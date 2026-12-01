@@ -184,6 +184,7 @@ static NSEventModifierFlags MLRelevantShortcutModifiers(NSEventModifierFlags f) 
 @property double edgeSensorLastSampleLogMs;
 @property double edgeSensorLastInsideLogMs;
 @property BOOL edgeMenuClickConsumedLocally;
+@property BOOL edgeMenuClickOpensOnRelease;
 - (BOOL)expandEdgeMenuForLocalClickAtCurrentPointer;
 - (double)nowMs;
 - (NSPoint)currentMouseLocationInViewCoordinates;
@@ -427,6 +428,30 @@ int main(void) { @autoreleasepool {
         [s deactivateEdgeMenuTemporaryReleaseAndRecaptureIfNeeded:NO];
         CHECK(!s.expanded, "closing the bar puts the controls away");
     }
+    // The remote-desktop pointer stays authoritative while capture is on, so a click
+    // that lands on the lit tab is really the player's, not a game click. A capture
+    // transition with the button held is exactly what the summon gate rejects, so the
+    // open must ride the matching release: the press is swallowed, the bar opens on
+    // let-up, and the pointer is handed to the bar instead of leaking to the host.
+    for (int edge = 1; edge <= 4; edge++) {
+        s = fresh(edge); s.isRemoteDesktopMode = YES; s.isMouseCaptured = YES;
+        s.wire = [NSMutableArray array];
+        NSRect handle = [s edgeMenuVisibleHandleRectInBounds:s.view.bounds];
+        s.systemPoint = NSMakePoint(NSMidX(handle), NSMidY(handle));
+        CHECK([s expandEdgeMenuForLocalClickAtCurrentPointer] && s.edgeMenuClickConsumedLocally &&
+              s.edgeMenuClickOpensOnRelease && !s.expanded,
+              "a captured tab click is consumed and defers the open to the release");
+        CHECK([s.wire count] == 0, "the captured tab click leaks no press to the host");
+        s.buttons = NO;
+        [s mouseUp:(NSEvent *)[Motion new]];
+        CHECK(s.expanded && !s.isMouseCaptured && !s.edgeMenuClickConsumedLocally &&
+              !s.edgeMenuClickOpensOnRelease,
+              "the matching release opens the bar and hands the pointer to it");
+        CHECK(s.edgeMenuTemporaryReleaseActive, "the opened bar keeps the local pointer");
+        CHECK(s.releases == 1, "the captured release uncaptures exactly once");
+        [s deactivateEdgeMenuTemporaryReleaseAndRecaptureIfNeeded:NO];
+        CHECK(!s.expanded, "closing the bar puts the controls away");
+    }
     // The light has to survive the pointer travelling to it. Pulling back from the band
     // onto the tab is how a click is actually aimed, and a tab that went dark on the way
     // made the lit state a promise the click could not keep.
@@ -663,10 +688,14 @@ int main(void) { @autoreleasepool {
               "desktop mode keeps capture on while the local pointer is still authoritative");
         fire(d.edgeSensorDwellTimer);
         CHECK(d.edgeMenuHandleArmed, "desktop mode lights the tab while capture is on");
-        CHECK([d expandEdgeMenuForLocalClickAtCurrentPointer] && d.expanded,
-              "a click on the lit tab opens the bar in desktop mode too");
-        CHECK(d.edgeMenuClickConsumedLocally,
-              "the matching release is swallowed with the press that opened the bar");
+        CHECK([d expandEdgeMenuForLocalClickAtCurrentPointer] && d.edgeMenuClickConsumedLocally &&
+              d.edgeMenuClickOpensOnRelease && !d.expanded,
+              "a captured desktop click is consumed and defers the open to the release");
+        d.buttons = NO;
+        [d mouseUp:(NSEvent *)[Motion new]];
+        CHECK(d.expanded && !d.isMouseCaptured && d.edgeMenuTemporaryReleaseActive,
+              "the desktop release opens the bar and hands the pointer to it");
+        CHECK(d.releases == 1, "the desktop release uncaptures exactly once");
     }
 
     // The oldest report in the file is "it works once, then never again". Thirty full

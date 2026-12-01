@@ -1648,6 +1648,8 @@ static MTLViewport MLViewportForContent(MLContentRect content)
     CGDirectDisplayID _preparedHDRDisplayID;
     BOOL _metalDrawScheduled;
     uint64_t _metalDrawScheduledMs;
+    uint64_t _metalDrawRequestGeneration;
+    uint64_t _metalDrawWatchdogLoggedGeneration;
     NSUInteger _lastLoggedDrawableWidth;
     NSUInteger _lastLoggedDrawableHeight;
     OSType _lastLoggedDecodedPixelFormat;
@@ -1931,11 +1933,16 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
 - (void)recordActualDrawableTime:(CFTimeInterval)time
                     submittedAt:(CFTimeInterval)submittedAt
                      generation:(uint64_t)generation
+                 drawableID:(uint64_t)drawableID
                    interpolated:(BOOL)interpolated
                          scaled:(BOOL)scaled
 {
     @synchronized(self) {
         if (generation != _actualPresentationState.generation) return;
+        // The drawable identity travels with the callback and lands inside the
+        // same lock, after the generation check: an older stream's completion
+        // cannot stamp the current session's diagnostics.
+        _actualPresentationLastDrawableID = drawableID;
         MLActualPresentationRecord(&_actualPresentationState, generation, time, submittedAt, interpolated, scaled);
         CFTimeInterval now = CACurrentMediaTime();
         if (now - _lastActualPresentationLogTime < 1.0) return;
@@ -2676,17 +2683,34 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
         return;
     }
 
+    uint64_t requestGeneration = 0;
+    // __block: the draw block re-evaluates current on the thread that finally
+    // runs it (main runloop), not on the requestor.
+    __block BOOL current = NO;
+
     @synchronized(self) {
         if (_metalDrawScheduled) {
             return;
         }
         _metalDrawScheduled = YES;
         _metalDrawScheduledMs = LiGetMillis();
+        // A new request retires every block already queued for an older one:
+        // an expired block that still draws would race the replacement, and a
+        // stop in between must not leave a queued draw for the next stream.
+        _metalDrawRequestGeneration += 1;
+        requestGeneration = _metalDrawRequestGeneration;
     }
 
     void (^drawBlock)(void) = ^{
         @synchronized(self) {
-            self->_metalDrawScheduled = NO;
+            current = requestGeneration == self->_metalDrawRequestGeneration;
+            if (current) {
+                self->_metalDrawScheduled = NO;
+            }
+        }
+
+        if (!current) {
+            return;
         }
 
         if (self->_activeRendererMode == MLActiveVideoRendererModeEnhanced && self->_metalView != nil) {
@@ -2710,26 +2734,28 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
 
 - (void)performWatchdogEnhancedDraw
 {
-    // Fallback for the posted draw block when the main runloop has been busy
-    // longer than a frame period (CUA screen capture/AX/paste bursts hold it
-    // for seconds; submitted=0 + queueAvg=0 freeze windows). Runs on the
-    // display-link thread; drawInMTKView: rechecks its own guards and the
-    // drawable pool is handed out on this same thread in normal operation.
+    // Watch for the posted draw block when the main runloop has been busy longer
+    // than a frame period (CUA screen capture/AX/paste bursts hold it for
+    // seconds; submitted=0 + queueAvg=0 freeze windows). The display-link
+    // thread only observes here: MTKView is main-thread UI-actor territory, so
+    // the draw itself stays with the main-thread block that the generation
+    // check above makes the single authority. One warning per request
+    // generation keeps a stuck main thread from logging at refresh rate.
     @synchronized(self) {
         if (!_metalDrawScheduled) {
             return;
         }
+        uint64_t requestGeneration = _metalDrawRequestGeneration;
         if (LiGetMillis() - _metalDrawScheduledMs < 100) {
             return;
         }
-        _metalDrawScheduled = NO;
-        if (_activeRendererMode != MLActiveVideoRendererModeEnhanced || _metalView == nil) {
+        if (_metalDrawWatchdogLoggedGeneration == requestGeneration) {
             return;
         }
+        _metalDrawWatchdogLoggedGeneration = requestGeneration;
         Log(LOG_W, @"[video] Main-thread draw watchdog: posted draw pending %llums, drawing from display link",
             (unsigned long long)(LiGetMillis() - _metalDrawScheduledMs));
     }
-    [_metalView draw];
 }
 
 - (void)publishVideoRuntimeStatusSummary:(NSString *)summaryKey
@@ -6049,9 +6075,9 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
             [drawable addPresentedHandler:^(id<MTLDrawable> presentedDrawable) {
                 __strong typeof(weakRenderer) renderer = weakRenderer;
                 if (!renderer) return;
-                renderer->_actualPresentationLastDrawableID = presentedDrawable.drawableID;
                 [renderer recordActualDrawableTime:presentedDrawable.presentedTime
                                        submittedAt:submittedAt generation:observationGeneration
+                                    drawableID:presentedDrawable.drawableID
                                      interpolated:presentingInterpolatedFrame scaled:actuallyScaled];
             }];
 

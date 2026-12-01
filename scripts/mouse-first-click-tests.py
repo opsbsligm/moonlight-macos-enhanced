@@ -28,9 +28,12 @@ HARNESS = r'''
 @property BOOL captureAllowed;
 @property NSMutableArray *wire;
 @property BOOL edgeMenuClickConsumedLocally;
+@property BOOL edgeMenuClickOpensOnRelease;
+@property NSInteger edgeMenuDockEdge;
 // Collapsed-tab ownership is exercised by edge_sensor_runtime_probe; this gate
 // only certifies the stream-click ordering.
 - (BOOL)expandEdgeMenuForLocalClickAtCurrentPointer;
+- (void)summonEdgeMenuDockForEdge:(NSInteger)edge reason:(NSString *)reason;
 - (void)ensureStreamWindowKeyIfPossible;
 - (void)resumeInputForExplicitStreamClick:(NSEvent *)event;
 - (void)updateCoreHIDFreeMouseTruthPointFromEvent:(NSEvent *)event;
@@ -42,6 +45,7 @@ HARNESS = r'''
 - (void)completeDeferredMouseUncaptureIfNeeded;
 @end
 @implementation ClickProbe
+- (void)summonEdgeMenuDockForEdge:(NSInteger)edge reason:(NSString *)reason {}
 - (BOOL)expandEdgeMenuForLocalClickAtCurrentPointer { return NO; }
 - (void)ensureStreamWindowKeyIfPossible {}
 // Explicit-release ownership is exercised by edge_sensor_runtime_probe.

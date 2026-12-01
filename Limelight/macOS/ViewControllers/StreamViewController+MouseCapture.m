@@ -3064,7 +3064,17 @@ static int MLSystemGlobalHotkeysSetEnabled(BOOL enabled) {
     [self logMouseClickDiagnosticsForPhase:@"left-up" event:event];
     if (self.edgeMenuClickConsumedLocally) {
         // The matching press was the control tab, not a game click: neither edge goes out.
+        BOOL opensOnRelease = self.edgeMenuClickOpensOnRelease;
         self.edgeMenuClickConsumedLocally = NO;
+        self.edgeMenuClickOpensOnRelease = NO;
+        if (opensOnRelease) {
+            // The press is down while the tab is clicked, and a capture transition
+            // with a button held is exactly what the summon gate rejects. The
+            // matching release is button-free, so the unified path applies here:
+            // uncapture, temporary pointer release, the open event the AI stream
+            // has been promised, none of which the direct expand carried.
+            [self summonEdgeMenuDockForEdge:self.edgeMenuDockEdge reason:@"edge-tab-click"];
+        }
         [self completeDeferredMouseUncaptureIfNeeded];
         return;
     }
@@ -3091,6 +3101,17 @@ static int MLSystemGlobalHotkeysSetEnabled(BOOL enabled) {
     NSRect handle = [self edgeMenuVisibleHandleRectInBounds:self.view.bounds];
     if (NSIsEmptyRect(handle) || !NSPointInRect(point, handle)) {
         return NO;
+    }
+    if (self.isMouseCaptured) {
+        // The press is down while the tab is aimed, and a capture transition with
+        // a button held is exactly what the summon gate rejects. Consume the pair
+        // and open on the matching release, where the unified path (uncapture,
+        // temporary pointer release, the edge_controls_opened event) applies.
+        self.edgeMenuClickConsumedLocally = YES;
+        self.edgeMenuClickOpensOnRelease = YES;
+        Log(LOG_I, @"[diag] Edge tab clicked while captured: opening on release edge=%ld",
+            (long)self.edgeMenuDockEdge);
+        return YES;
     }
     [self activateEdgeMenuDockForExitEdge:self.edgeMenuDockEdge];
     self.edgeMenuClickConsumedLocally = self.edgeMenuButtonExpanded;
