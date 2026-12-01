@@ -2683,6 +2683,9 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
         return;
     }
 
+    uint64_t requestGeneration = 0;
+    BOOL current = NO;
+
     @synchronized(self) {
         if (_metalDrawScheduled) {
             return;
@@ -2693,12 +2696,12 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
         // an expired block that still draws would race the replacement, and a
         // stop in between must not leave a queued draw for the next stream.
         _metalDrawRequestGeneration += 1;
-        uint64_t requestGeneration = _metalDrawRequestGeneration;
+        requestGeneration = _metalDrawRequestGeneration;
     }
 
     void (^drawBlock)(void) = ^{
         @synchronized(self) {
-            BOOL current = requestGeneration == self->_metalDrawRequestGeneration;
+            current = requestGeneration == self->_metalDrawRequestGeneration;
             if (current) {
                 self->_metalDrawScheduled = NO;
             }
