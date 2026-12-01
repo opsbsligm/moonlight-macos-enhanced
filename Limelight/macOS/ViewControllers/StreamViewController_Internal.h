@@ -612,6 +612,9 @@ static const NSTimeInterval MLStatsOverlayRefreshIntervalSec = 0.5;
 // A left press that opened the collapsed tab was consumed locally; its release must
 // not reach the host either, or the game sees an unpaired button-up.
 @property (nonatomic) BOOL edgeMenuClickConsumedLocally;
+// The tab was pressed while the pointer was still captured: the pair is consumed,
+// the bar opens on the matching release where a capture transition is safe.
+@property (nonatomic) BOOL edgeMenuClickOpensOnRelease;
 @property (nonatomic) double edgeSensorLastSampleLogMs;
 @property (nonatomic) double edgeSensorLastRefusalLogMs;
 @property (nonatomic) double edgeSensorLastInsideLogMs;
