@@ -2684,7 +2684,9 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
     }
 
     uint64_t requestGeneration = 0;
-    BOOL current = NO;
+    // __block: the draw block re-evaluates current on the thread that finally
+    // runs it (main runloop), not on the requestor.
+    __block BOOL current = NO;
 
     @synchronized(self) {
         if (_metalDrawScheduled) {
