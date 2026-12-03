@@ -137,7 +137,6 @@ static __declspec(thread) PML_CONTROL_STREAM_CONTEXT tls_CurrentControlStreamCtx
 static __thread PML_CONTROL_STREAM_CONTEXT tls_CurrentControlStreamCtx = NULL;
 #endif
 
-static atomic_uint_fast64_t sClipboardItemCounter = 1;
 
 static bool sendMessageAndForget(PML_CONTROL_STREAM_CONTEXT ctx, short ptype,
                                  short paylen, const void* payload,
@@ -479,11 +478,6 @@ static bool isClipboardItemTypeSupportedByHost(PML_CONTROL_STREAM_CONTEXT ctx,
            (SunshineFeatureFlags & featureFlag) != 0;
 }
 
-static uint64_t generateClipboardItemId(void) {
-    return (uint64_t)atomic_fetch_add_explicit(&sClipboardItemCounter, 1,
-                                               memory_order_relaxed);
-}
-
 static bool isClipboardTransferLengthValid(uint8_t itemType,
                                            uint32_t totalLength) {
     switch (itemType) {
@@ -555,18 +549,6 @@ static int sendClipboardControlPacket(PML_CONTROL_STREAM_CONTEXT ctx,
     }
 
     return 0;
-}
-
-static void sendClipboardCancelBestEffort(PML_CONTROL_STREAM_CONTEXT ctx,
-                                          uint64_t itemId) {
-    char payload[1 + sizeof(uint64_t)];
-    BYTE_BUFFER bb;
-
-    BbInitializeWrappedBuffer(&bb, payload, 0, sizeof(payload), BYTE_ORDER_LITTLE);
-    BbPut8(&bb, LI_CLIPBOARD_MSG_ITEM_CANCEL);
-    BbPut64(&bb, itemId);
-
-    (void)sendClipboardControlPacket(ctx, payload, sizeof(payload), false);
 }
 
 // Cleans up control stream
@@ -1335,19 +1317,171 @@ static void queueAsyncCallback(PML_CONTROL_STREAM_CONTEXT ctx, PNVCTL_ENET_PACKE
     }
 }
 
+static bool handleClipboardV1Frame(PML_CONTROL_STREAM_CONTEXT ctx,
+                                   uint8_t frameKind,
+                                   uint32_t token,
+                                   uint32_t frameLength,
+                                   BYTE_BUFFER* bb);
+static void dispatchLegacyClipboardMessage(PML_CONTROL_STREAM_CONTEXT ctx,
+                                           BYTE_BUFFER* bb,
+                                           uint8_t kind);
+
 static void handleClipboardPacket(PML_CONTROL_STREAM_CONTEXT ctx,
                                   PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr,
                                   int packetLength) {
     BYTE_BUFFER bb;
-    uint8_t kind;
+    uint8_t first;
 
     BbInitializeWrappedBuffer(&bb, (char*)ctlHdr, sizeof(*ctlHdr),
                               packetLength - sizeof(*ctlHdr), BYTE_ORDER_LITTLE);
-    if (!BbGet8(&bb, &kind)) {
+    if (!BbGet8(&bb, &first)) {
         Limelog("Clipboard packet missing message kind\n");
         return;
     }
 
+    // Remember where the kind byte ended: the legacy dispatch expects the
+    // buffer positioned right after it.
+    unsigned int legacyPosition = bb.position;
+
+    // The Sunshine user-session agent speaks the single v1 frame
+    // (version, kind, u32 token, u32 length, payload) rather than the
+    // legacy 7-kind message stream. The first byte of a v1 frame is always
+    // the version; the legacy kind values 1..3 overlap it, so an older
+    // legacy host still falls through to the legacy dispatch below.
+    if (first == LI_CLIPBOARD_V1_VERSION &&
+            bb.length - bb.position >= LI_CLIPBOARD_V1_FRAME_HEADER) {
+        uint8_t frameKind;
+        uint32_t token;
+        uint32_t frameLength;
+
+        BbGet8(&bb, &frameKind);
+        BbGet32(&bb, &token);
+        BbGet32(&bb, &frameLength);
+
+        if (frameLength <= bb.length - bb.position) {
+            if (handleClipboardV1Frame(ctx, frameKind, token, frameLength, &bb)) {
+                return;
+            }
+        }
+        else {
+            Limelog("Clipboard v1 frame header declares %u payload bytes but only %u remain; "
+                    "falling back to legacy dispatch\n",
+                    frameLength, bb.length - bb.position);
+            bb.position = legacyPosition;
+        }
+    }
+
+    // Legacy 7-kind message stream (pre-v1 hosts). Note the ambiguity with a
+    // 9-byte v1 empty-text frame: both start with 0x01. Only a real legacy
+    // host would produce that shape today; if one ever shows up, its BIND
+    // command (0x01) is indistinguishable from a v1 text frame header and
+    // will be consumed as the latter.
+    bb.position = legacyPosition;
+    dispatchLegacyClipboardMessage(ctx, &bb, first);
+}
+
+static bool handleClipboardV1Frame(PML_CONTROL_STREAM_CONTEXT ctx,
+                                   uint8_t frameKind,
+                                   uint32_t token,
+                                   uint32_t frameLength,
+                                   BYTE_BUFFER* bb) {
+    LI_CLIPBOARD_ITEM item;
+    uint8_t* data = NULL;
+
+    switch (frameKind) {
+    case LI_CLIPBOARD_V1_KIND_TEXT:
+        break;
+    case LI_CLIPBOARD_V1_KIND_PNG:
+        break;
+    case LI_CLIPBOARD_V1_KIND_REF:
+        // The agent's out-of-band blob endpoint is not reachable from this
+        // client; the change degrades to dropped content by design.
+        Limelog("Clipboard v1 REF frame (token=%u, %u bytes) dropped: no blob channel\n",
+                token, frameLength);
+        return true;
+    case LI_CLIPBOARD_V1_KIND_FILE_OFFER:
+        Limelog("Clipboard v1 file-offer frame (token=%u, %u bytes) dropped: no file channel\n",
+                token, frameLength);
+        return true;
+    default:
+        Limelog("Unknown clipboard v1 frame kind: %u\n", frameKind);
+        return true;
+    }
+
+    memset(&item, 0, sizeof(item));
+    item.contentHash = 0;
+
+    if (frameKind == LI_CLIPBOARD_V1_KIND_TEXT) {
+        if (!isClipboardTransferLengthValid(LI_CLIPBOARD_ITEM_TYPE_TEXT, frameLength)) {
+            Limelog("Clipboard v1 TEXT frame exceeded configured size limits: length=%u\n",
+                    frameLength);
+            return true;
+        }
+
+        if (frameLength == 0) {
+            // A standalone empty text frame is the agent's remote-clear
+            // signal; map it onto the empty snapshot.
+            item.type = LI_CLIPBOARD_ITEM_TYPE_NONE;
+            item.flags = LI_CLIPBOARD_TRANSFER_FLAG_SNAPSHOT;
+            item.mimeType = "";
+            item.name = "";
+        }
+        else {
+            item.type = LI_CLIPBOARD_ITEM_TYPE_TEXT;
+            item.mimeType = "text/plain";
+            item.name = "";
+            data = malloc(frameLength);
+            if (data == NULL) {
+                Limelog("Clipboard v1 TEXT frame failed to allocate %u bytes\n",
+                        frameLength);
+                return true;
+            }
+            if (frameLength != 0 && !BbGetBytes(bb, data, frameLength)) {
+                Limelog("Clipboard v1 TEXT frame payload truncated\n");
+                free(data);
+                return true;
+            }
+            item.data = data;
+            item.length = frameLength;
+        }
+    }
+    else {
+        if (!isClipboardTransferLengthValid(LI_CLIPBOARD_ITEM_TYPE_IMAGE, frameLength)) {
+            Limelog("Clipboard v1 PNG frame exceeded configured size limits: length=%u\n",
+                    frameLength);
+            return true;
+        }
+
+        item.type = LI_CLIPBOARD_ITEM_TYPE_IMAGE;
+        item.mimeType = "image/png";
+        item.name = "";
+        if (frameLength != 0) {
+            data = malloc(frameLength);
+            if (data == NULL) {
+                Limelog("Clipboard v1 PNG frame failed to allocate %u bytes\n",
+                        frameLength);
+                return true;
+            }
+            if (frameLength != 0 && !BbGetBytes(bb, data, frameLength)) {
+                Limelog("Clipboard v1 PNG frame payload truncated\n");
+                free(data);
+                return true;
+            }
+            item.data = data;
+            item.length = frameLength;
+        }
+    }
+
+    // The v1 frame carries no hash; the ObjC layer computes one locally
+    // (contentHash 0) for echo suppression.
+    ListenerCallbacks.clipboardItemReceived(&item);
+    free(data);
+    return true;
+}
+
+static void dispatchLegacyClipboardMessage(PML_CONTROL_STREAM_CONTEXT ctx,
+                                           BYTE_BUFFER* bb,
+                                           uint8_t kind) {
     switch (kind) {
     case LI_CLIPBOARD_MSG_ITEM_START: {
         uint8_t transferFlags;
@@ -1362,14 +1496,14 @@ static void handleClipboardPacket(PML_CONTROL_STREAM_CONTEXT ctx,
         char* name = NULL;
         uint8_t* data = NULL;
 
-        if (!BbGet8(&bb, &transferFlags) ||
-                !BbGet8(&bb, &itemType) ||
-                !BbGet8(&bb, &reserved) ||
-                !BbGet64(&bb, &itemId) ||
-                !BbGet64(&bb, &contentHash) ||
-                !BbGet32(&bb, &totalLength) ||
-                !BbGet16(&bb, &mimeTypeLength) ||
-                !BbGet16(&bb, &nameLength)) {
+        if (!BbGet8(bb, &transferFlags) ||
+                !BbGet8(bb, &itemType) ||
+                !BbGet8(bb, &reserved) ||
+                !BbGet64(bb, &itemId) ||
+                !BbGet64(bb, &contentHash) ||
+                !BbGet32(bb, &totalLength) ||
+                !BbGet16(bb, &mimeTypeLength) ||
+                !BbGet16(bb, &nameLength)) {
             Limelog("Clipboard ITEM_START header truncated\n");
             return;
         }
@@ -1387,13 +1521,13 @@ static void handleClipboardPacket(PML_CONTROL_STREAM_CONTEXT ctx,
             return;
         }
 
-        mimeType = allocClipboardStringFromBytes(&bb, mimeTypeLength);
+        mimeType = allocClipboardStringFromBytes(bb, mimeTypeLength);
         if (mimeType == NULL) {
             Limelog("Clipboard ITEM_START failed to allocate mime type\n");
             return;
         }
 
-        name = allocClipboardStringFromBytes(&bb, nameLength);
+        name = allocClipboardStringFromBytes(bb, nameLength);
         if (name == NULL) {
             Limelog("Clipboard ITEM_START failed to allocate item name\n");
             free(mimeType);
@@ -1436,10 +1570,10 @@ static void handleClipboardPacket(PML_CONTROL_STREAM_CONTEXT ctx,
         uint32_t chunkOffset;
         uint32_t newReceivedLength;
 
-        if (!BbGet8(&bb, &reserved) ||
-                !BbGet16(&bb, &chunkLength) ||
-                !BbGet64(&bb, &itemId) ||
-                !BbGet32(&bb, &chunkOffset)) {
+        if (!BbGet8(bb, &reserved) ||
+                !BbGet16(bb, &chunkLength) ||
+                !BbGet64(bb, &itemId) ||
+                !BbGet32(bb, &chunkOffset)) {
             Limelog("Clipboard ITEM_CHUNK header truncated\n");
             return;
         }
@@ -1460,7 +1594,7 @@ static void handleClipboardPacket(PML_CONTROL_STREAM_CONTEXT ctx,
         }
 
         if (chunkLength != 0 &&
-                !BbGetBytes(&bb,
+                !BbGetBytes(bb,
                             ctx->incomingClipboardTransfer.data + chunkOffset,
                             chunkLength)) {
             Limelog("Clipboard ITEM_CHUNK payload truncated\n");
@@ -1478,7 +1612,7 @@ static void handleClipboardPacket(PML_CONTROL_STREAM_CONTEXT ctx,
         uint64_t itemId;
         LI_CLIPBOARD_ITEM item;
 
-        if (!BbGet64(&bb, &itemId)) {
+        if (!BbGet64(bb, &itemId)) {
             Limelog("Clipboard ITEM_END truncated\n");
             return;
         }
@@ -1518,7 +1652,7 @@ static void handleClipboardPacket(PML_CONTROL_STREAM_CONTEXT ctx,
     case LI_CLIPBOARD_MSG_ITEM_CANCEL: {
         uint64_t itemId;
 
-        if (!BbGet64(&bb, &itemId)) {
+        if (!BbGet64(bb, &itemId)) {
             Limelog("Clipboard ITEM_CANCEL truncated\n");
             return;
         }
@@ -2223,17 +2357,10 @@ int LiRequestClipboardSnapshot(void) {
 
 int LiSendClipboardItemCtx(PML_CONTROL_STREAM_CONTEXT ctx,
                            const LI_CLIPBOARD_ITEM* item) {
-    const char* mimeType;
-    const char* name;
-    uint16_t mimeTypeLength;
-    uint16_t nameLength;
-    uint64_t itemId;
-    uint64_t contentHash;
-    size_t startPayloadLength;
-    char* startPayload;
+    uint8_t frameKind;
+    uint32_t payloadLength;
+    char* frame;
     BYTE_BUFFER bb;
-    uint32_t offset;
-    int err;
 
     if (item == NULL) {
         return -1;
@@ -2251,100 +2378,57 @@ int LiSendClipboardItemCtx(PML_CONTROL_STREAM_CONTEXT ctx,
         return -1;
     }
 
-    mimeType = item->mimeType;
-    if (mimeType == NULL) {
-        switch (item->type) {
-        case LI_CLIPBOARD_ITEM_TYPE_TEXT:
-            mimeType = "text/plain;charset=utf-8";
-            break;
-        case LI_CLIPBOARD_ITEM_TYPE_IMAGE:
-            mimeType = "image/png";
-            break;
-        default:
-            mimeType = "";
-            break;
-        }
-    }
-
-    name = item->name != NULL ? item->name : "";
-    mimeTypeLength = (uint16_t)strlen(mimeType);
-    nameLength = (uint16_t)strlen(name);
-    if (mimeTypeLength != strlen(mimeType) || nameLength != strlen(name)) {
+    // Map the item onto the agent's v1 frame kinds. An empty item is the
+    // remote-clear signal; the agent applies a standalone empty text frame
+    // exactly that way.
+    switch (item->type) {
+    case LI_CLIPBOARD_ITEM_TYPE_TEXT:
+        frameKind = LI_CLIPBOARD_V1_KIND_TEXT;
+        break;
+    case LI_CLIPBOARD_ITEM_TYPE_IMAGE:
+        frameKind = LI_CLIPBOARD_V1_KIND_PNG;
+        break;
+    case LI_CLIPBOARD_ITEM_TYPE_NONE:
+        frameKind = LI_CLIPBOARD_V1_KIND_TEXT;
+        break;
+    default:
+        Limelog("Clipboard item with unsupported type for v1 frame: %u\n",
+                item->type);
         return -1;
     }
 
-    itemId = item->itemId != 0 ? item->itemId : generateClipboardItemId();
-    contentHash = item->contentHash;
-
-    startPayloadLength = 1 + 1 + 1 + 1 + sizeof(uint64_t) + sizeof(uint64_t) +
-                         sizeof(uint32_t) + sizeof(uint16_t) +
-                         sizeof(uint16_t) + mimeTypeLength + nameLength;
-    startPayload = malloc(startPayloadLength);
-    if (startPayload == NULL) {
+    payloadLength = item->length;
+    if (payloadLength > LI_CLIPBOARD_V1_MAX_INLINE) {
+        // Above the agent's inline ceiling the payload would travel over the
+        // agent's blob endpoint, which this client cannot follow.
+        Limelog("Clipboard v1 payload of %u bytes exceeds inline limit %d; "
+                "change dropped\n",
+                payloadLength, LI_CLIPBOARD_V1_MAX_INLINE);
         return -1;
     }
 
-    BbInitializeWrappedBuffer(&bb, startPayload, 0, (int)startPayloadLength,
+    frame = malloc(LI_CLIPBOARD_V1_FRAME_HEADER + payloadLength);
+    if (frame == NULL) {
+        return -1;
+    }
+
+    BbInitializeWrappedBuffer(&bb, frame, 0,
+                              LI_CLIPBOARD_V1_FRAME_HEADER + (int)payloadLength,
                               BYTE_ORDER_LITTLE);
-    BbPut8(&bb, LI_CLIPBOARD_MSG_ITEM_START);
-    BbPut8(&bb, 0);
-    BbPut8(&bb, item->type);
-    BbPut8(&bb, 0);
-    BbPut64(&bb, itemId);
-    BbPut64(&bb, contentHash);
-    BbPut32(&bb, item->length);
-    BbPut16(&bb, mimeTypeLength);
-    BbPut16(&bb, nameLength);
-    BbPutBytes(&bb, (const uint8_t*)mimeType, mimeTypeLength);
-    BbPutBytes(&bb, (const uint8_t*)name, nameLength);
-
-    err = sendClipboardControlPacket(ctx, startPayload, (int)startPayloadLength,
-                                     true);
-    free(startPayload);
-    if (err != 0) {
-        return err;
+    BbPut8(&bb, LI_CLIPBOARD_V1_VERSION);
+    BbPut8(&bb, frameKind);
+    BbPut32(&bb, 0);
+    BbPut32(&bb, payloadLength);
+    if (payloadLength != 0) {
+        BbPutBytes(&bb, item->data, payloadLength);
     }
 
-    for (offset = 0; offset < item->length; offset += LI_CLIPBOARD_MAX_CHUNK_SIZE) {
-        uint16_t chunkLength =
-            (uint16_t)MIN((uint32_t)LI_CLIPBOARD_MAX_CHUNK_SIZE,
-                          item->length - offset);
-        size_t chunkPayloadLength =
-            1 + 1 + sizeof(uint16_t) + sizeof(uint64_t) + sizeof(uint32_t) +
-            chunkLength;
-        char* chunkPayload = malloc(chunkPayloadLength);
-        if (chunkPayload == NULL) {
-            sendClipboardCancelBestEffort(ctx, itemId);
-            return -1;
-        }
-
-        BbInitializeWrappedBuffer(&bb, chunkPayload, 0, (int)chunkPayloadLength,
-                                  BYTE_ORDER_LITTLE);
-        BbPut8(&bb, LI_CLIPBOARD_MSG_ITEM_CHUNK);
-        BbPut8(&bb, 0);
-        BbPut16(&bb, chunkLength);
-        BbPut64(&bb, itemId);
-        BbPut32(&bb, offset);
-        BbPutBytes(&bb, item->data + offset, chunkLength);
-
-        err = sendClipboardControlPacket(ctx, chunkPayload,
-                                         (int)chunkPayloadLength, true);
-        free(chunkPayload);
-        if (err != 0) {
-            sendClipboardCancelBestEffort(ctx, itemId);
-            return err;
-        }
-    }
-
-    {
-        char endPayload[1 + sizeof(uint64_t)];
-        BbInitializeWrappedBuffer(&bb, endPayload, 0, sizeof(endPayload),
-                                  BYTE_ORDER_LITTLE);
-        BbPut8(&bb, LI_CLIPBOARD_MSG_ITEM_END);
-        BbPut64(&bb, itemId);
-        return sendClipboardControlPacket(ctx, endPayload, sizeof(endPayload),
-                                          false);
-    }
+    int err = sendClipboardControlPacket(ctx, frame,
+                                         LI_CLIPBOARD_V1_FRAME_HEADER +
+                                             (int)payloadLength,
+                                         false);
+    free(frame);
+    return err;
 }
 
 int LiSendClipboardItem(const LI_CLIPBOARD_ITEM* item) {

@@ -973,20 +973,31 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
         return;
     }
 
+    // A zero-length sample is libopus packet-loss-concealment, not traffic:
+    // RtpAudioQueue returns an empty entry for every lost RTP packet and
+    // AudioStream feeds (NULL, 0) straight in. Counting those as traffic
+    // made a silent host's PLC stream look alive, so "appears dead"
+    // (throttled, every ~800 underruns) fired 41 times in one field session
+    // while the host simply had no audio playing. Gate both the traffic
+    // stamp and the first-traffic note to real samples.
+    BOOL isRealTraffic = sampleLength > 0;
+
     // P1 audio triage: the first real sample flips the flag. If 30s of silence
     // preceded it (muted device, output unplugged, host restarted), say so once --
     // every underrun warning before this moment was derived from that silence.
-    if (!conn->_audioEverReceivedTraffic) {
-        conn->_audioEverReceivedTraffic = YES;
-        uint64_t elapsedNs = (uint64_t)dispatch_time(DISPATCH_TIME_NOW, 0) - conn->_audioTrafficArmedTime;
-        if (elapsedNs >= 30ull * NSEC_PER_SEC) {
-            Log(LOG_I, @"Host audio traffic arrived after %llds of silence (backend=%d): "
-                @"the earlier underrun warnings were host-side silence, not a client fault",
-                (long long)(elapsedNs / NSEC_PER_SEC),
-                (int)conn->_audioRendererBackend);
+    if (isRealTraffic) {
+        if (!conn->_audioEverReceivedTraffic) {
+            conn->_audioEverReceivedTraffic = YES;
+            uint64_t elapsedNs = (uint64_t)dispatch_time(DISPATCH_TIME_NOW, 0) - conn->_audioTrafficArmedTime;
+            if (elapsedNs >= 30ull * NSEC_PER_SEC) {
+                Log(LOG_I, @"Host audio traffic arrived after %llds of silence (backend=%d): "
+                    @"the earlier underrun warnings were host-side silence, not a client fault",
+                    (long long)(elapsedNs / NSEC_PER_SEC),
+                    (int)conn->_audioRendererBackend);
+            }
         }
+        conn->_audioLastTrafficTime = (uint64_t)dispatch_time(DISPATCH_TIME_NOW, 0);
     }
-    conn->_audioLastTrafficTime = (uint64_t)dispatch_time(DISPATCH_TIME_NOW, 0);
 
     int decodeLen;
 

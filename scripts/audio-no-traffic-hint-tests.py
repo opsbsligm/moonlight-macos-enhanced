@@ -43,10 +43,11 @@ ARM_ANCHOR = """    // P1 audio triage: a fresh session starts silent-unknown; t
     conn->_audioEverReceivedTraffic = NO;
     conn->_audioTrafficArmedTime = (uint64_t)dispatch_time(DISPATCH_TIME_NOW, 0);"""
 
-FLIP_ANCHOR = """    if (!conn->_audioEverReceivedTraffic) {
-        conn->_audioEverReceivedTraffic = YES;
-        uint64_t elapsedNs = (uint64_t)dispatch_time(DISPATCH_TIME_NOW, 0) - conn->_audioTrafficArmedTime;
-        if (elapsedNs >= 30ull * NSEC_PER_SEC) {"""
+FLIP_ANCHOR = """    if (isRealTraffic) {
+        if (!conn->_audioEverReceivedTraffic) {
+            conn->_audioEverReceivedTraffic = YES;
+            uint64_t elapsedNs = (uint64_t)dispatch_time(DISPATCH_TIME_NOW, 0) - conn->_audioTrafficArmedTime;
+            if (elapsedNs >= 30ull * NSEC_PER_SEC) {"""
 
 HINT_ANCHOR = """        if (copiedFrames == 0 && !_audioEverReceivedTraffic) {
             uint64_t elapsedNs = (uint64_t)dispatch_time(DISPATCH_TIME_NOW, 0) - _audioTrafficArmedTime;
@@ -73,9 +74,9 @@ def run_self_test():
         ),
         (
             CONN_M,
-            "    if (!conn->_audioEverReceivedTraffic) {\n        conn->_audioEverReceivedTraffic = YES;",
-            "    if (NO) {\n        /* MUTATION PLANTED: first sample never flips the latch */",
-            "first real sample no longer flips the latch: the one-shot clarification and the host hint would fire forever",
+            "    if (isRealTraffic) {\n        if (!conn->_audioEverReceivedTraffic) {",
+            "    if (sampleLength >= 0) {  /* MUTATION PLANTED: zero-length PLC placeholder counts as traffic */\n        if (!conn->_audioEverReceivedTraffic) {",
+            "PLC zero-length placeholders flip the latch and stamp traffic again: a silent host looks alive and the one-shot clarification never fires",
         ),
         (
             CONN_M,

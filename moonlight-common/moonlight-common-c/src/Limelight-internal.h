@@ -89,6 +89,23 @@ extern int AppVersionQuad[4];
 #define LI_CLIPBOARD_MSG_ITEM_END 0x06
 #define LI_CLIPBOARD_MSG_ITEM_CANCEL 0x07
 
+#define LI_CLIPBOARD_V1_FRAME_HEADER 10
+
+// Sunshine clipboard sync extension frame kinds. The legacy 7-kind message
+// stream above was this fork's original protocol; the Sunshine user-session
+// agent speaks the single v1 frame instead:
+//   u8 version (=1), u8 kind, u32 token (LE), u32 length (LE), payload
+#define LI_CLIPBOARD_V1_VERSION 0x01
+#define LI_CLIPBOARD_V1_KIND_TEXT 0x01
+#define LI_CLIPBOARD_V1_KIND_PNG 0x02
+#define LI_CLIPBOARD_V1_KIND_REF 0x03
+#define LI_CLIPBOARD_V1_KIND_FILE_OFFER 0x04
+
+// The agent only accepts inline frames up to this size; larger payloads
+// travel out-of-band over the agent's blob endpoint, which this client
+// cannot follow. Keep the two in step.
+#define LI_CLIPBOARD_V1_MAX_INLINE 60000
+
 #define LI_CLIPBOARD_TRANSFER_FLAG_SNAPSHOT 0x01
 #define LI_CLIPBOARD_MAX_CHUNK_SIZE 16384
 #define LI_CLIPBOARD_MAX_IMAGE_SIZE (4U * 1024U * 1024U)
