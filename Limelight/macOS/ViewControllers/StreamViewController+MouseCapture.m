@@ -5,6 +5,7 @@
 
 #import "StreamViewController_Internal.h"
 #import "Moonlight-Swift.h"
+#import "HIDSupport_Internal.h"
 #import "PointerEntryPolicy.h"
 #import "AIEventEmitter.h"
 #import <dlfcn.h>
