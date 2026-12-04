@@ -2728,6 +2728,23 @@ static NSString *MLLogRow(NSString *level, NSString *category, NSString *message
     self.hidSupport.inputContext = NULL;
     self.controllerSupport.inputContext = NULL;
 
+    // The reconnect replaces the HIDSupport instance below (prepareForStreaming
+    // allocates a fresh one), but isMouseCaptured outlives that swap. If it
+    // stays set, the captureMouse that connectionStarted calls right after the
+    // new link comes up returns at its "already captured" guard before it can
+    // re-arm the fresh instance's input gate, and every keyDown is then gated
+    // away while the pointer -- which does not check that gate -- keeps
+    // working. Releasing the capture here also restores the cursor hide
+    // balance the re-capture would otherwise double-count, and keeps the
+    // re-capture's mouse_capture event honest.
+    {
+        BOOL wasCaptured = self.isMouseCaptured;
+        [self uncaptureMouseWithCode:@"MUC110"
+                               reason:[NSString stringWithFormat:@"reconnect-teardown:%@", reason ?: @"unknown"]];
+        Log(LOG_I, @"[diag] Reconnect teardown released capture before HID rebuild: wasCaptured=%d reason=%@",
+            wasCaptured ? 1 : 0, reason ?: @"unknown");
+    }
+
     Log(LOG_I, @"[diag] Reconnect requested: reason=%@", reason ?: @"unknown");
     self.reconnectAttemptCount += 1;
     // Re-arm the connect watchdog for the attempt about to start. The first

@@ -360,6 +360,17 @@ def main():
           "a reconnection re-arms the connect watchdog, so a relaunch that dies "
             "during launch still resolves the overlay instead of leaving "
             "reconnectInProgress set forever")
+    # The 2026-12-04 payload-stall case: the reconnect swapped in a fresh
+    # HIDSupport but isMouseCaptured survived the swap, so the captureMouse
+    # in connectionStarted returned at its "already captured" guard and the
+    # new instance's input gate never re-armed -- every keyDown was gated
+    # away while the pointer kept working. Releasing the capture during
+    # teardown keeps the two in lock step.
+    check('uncaptureMouseWithCode:@"MUC110"' in attempt_body,
+          "a reconnection releases the capture before the HID rebuild, so "
+            "the re-capture after the new link comes up re-arms the fresh "
+            "instance's input gate instead of returning at the "
+            "'already captured' guard with every keyDown swallowed")
     close_body = method_body(winmodes, "- (void)closeWindowFromMainQueueWithMessage:")
     check("self.reconnectInProgress = NO" in close_body,
           "closing the stream window clears reconnectInProgress, so the next "
@@ -448,6 +459,17 @@ def mutations():
          "the host-gone caller was removed; the backoff never learns the host is gone"),
         # Reconnect-flag leak fixes: each mutation must turn the section-3
         # assertions red.
+    (DIAG,
+     "    {\n"
+     "        BOOL wasCaptured = self.isMouseCaptured;\n"
+     "        [self uncaptureMouseWithCode:@\"MUC110\"\n"
+     "                               reason:[NSString stringWithFormat:@\"reconnect-teardown:%@\", reason ?: @\"unknown\"]];\n"
+     "        Log(LOG_I, @\"[diag] Reconnect teardown released capture before HID rebuild: wasCaptured=%d reason=%@\",\n"
+     "            wasCaptured ? 1 : 0, reason ?: @\"unknown\");\n"
+     "    }\n",
+     "    /* PLANTED: capture released only on the old instance */\n",
+     "the reconnect kept isMouseCaptured set across the HID swap, so the "
+     "re-capture returned early and the fresh input gate never re-armed"),
         (DIAG,
          "    Log(LOG_I, @\"[diag] Reconnect requested: reason=%@\", reason ?: @\"unknown\");\n"
          "    self.reconnectAttemptCount += 1;\n"
