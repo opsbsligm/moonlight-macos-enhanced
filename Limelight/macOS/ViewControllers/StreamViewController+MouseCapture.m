@@ -3873,6 +3873,11 @@ static int MLSystemGlobalHotkeysSetEnabled(BOOL enabled) {
     [self refreshMouseMovedAcceptanceState];
     [self updateControlCenterEntrypointHints];
     [self noteInputDiagnosticsCaptureArmed];
+    // The settings-change path is the only place that records the pointer path, so a
+    // session that never touched a mouse setting leaves the ledger empty and the
+    // report prints unknown for a path that was in force the whole time. Capture is
+    // where the session commits to its input state, so record it there.
+    [self.hidSupport recordMouseInputPathStateIntoLedger];
     Log(LOG_D, @"[diag] captureMouse armed: key=%d fullscreen=%d remoteDesktop=%d inputCtx=%p",
         window.isKeyWindow ? 1 : 0,
         [self isWindowFullscreen] ? 1 : 0,

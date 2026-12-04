@@ -67,6 +67,7 @@ LEDGER_SOURCE = "Limelight/Input/InputDiagnosticsLedger.m"
 INVENTORY_HEADER = "Limelight/Input/MLControllerInventory.h"
 INVENTORY_SOURCE = "Limelight/Input/MLControllerInventory.m"
 HID = "Limelight/Input/HIDSupport.m"
+MOUSE_CAPTURE = "Limelight/macOS/ViewControllers/StreamViewController+MouseCapture.m"
 HID_INVENTORY = "Limelight/Input/HIDSupport+Inventory.m"
 STREAM_DIAG = "Limelight/macOS/ViewControllers/StreamViewController+Diagnostics.m"
 PBX = "Moonlight.xcodeproj/project.pbxproj"
@@ -1951,6 +1952,10 @@ def main():
           hid.count("InputDiagnosticsLedger sharedLedger") >= 3,
           "the input code records the strategy, the CoreHID outcome and the sender that moved "
           "the pointer, from the places that decide them")
+    capture = read(MOUSE_CAPTURE)
+    check("[self.hidSupport recordMouseInputPathStateIntoLedger];" in capture,
+          "capture records the pointer path the session committed to, so a stream that never "
+          "touched a mouse setting still leaves the report a non-unknown path")
     stream_diag = read(STREAM_DIAG)
     check("noteStreamStarted" in stream_diag and "noteStreamEndedWithReason:" in stream_diag and
           stream_diag.count("[self publishInputDiagnosticsToLedger];") >= 3,

@@ -367,6 +367,7 @@
 - (void)setupCoreHIDMouseDriverIfNeeded;
 - (void)tearDownCoreHIDMouseDriver;
 - (void)refreshMouseInputConfiguration;
+- (void)recordMouseInputPathStateIntoLedger;
 - (void)recordMouseButtonDiagnosticsAction:(NSString *)action
                                     button:(int)button
                                       mask:(uint32_t)mask
