@@ -726,8 +726,35 @@ static NSString *MachineParamState(DiagnosticsFeatureParam *param, double effect
         // Raw bytes rather than the MiB the prose block prints: a checker grading a bandwidth
         // claim must not have to reproduce a division that was only ever meant to be readable.
         [lines addObject:[NSString stringWithFormat:@"ml.video.bytes=%llu", state.receivedBytes]];
+        if (state.videoMeasurementWindowMs > 0) {
+            [lines addObject:[NSString stringWithFormat:@"ml.video.measurement_window_ms=%llu",
+                              state.videoMeasurementWindowMs]];
+        }
         [lines addObject:[NSString stringWithFormat:@"ml.video.format=%@",
                           state.videoFormatName.length > 0 ? state.videoFormatName : @"unknown"]];
+    }
+
+    NSDictionary<NSString *, NSNumber *> *presentation = state.actualPresentation;
+    BOOL presentationAvailable = [presentation[@"available"] boolValue];
+    BOOL waitAvailable = presentationAvailable && [presentation[@"waitAvailable"] boolValue];
+    [lines addObject:[NSString stringWithFormat:@"ml.video.presentation.available=%@",
+                      ReportYesNo(presentationAvailable)]];
+    [lines addObject:[NSString stringWithFormat:@"ml.video.presentation.wait_available=%@",
+                      ReportYesNo(waitAvailable)]];
+    NSUInteger sampleCount = [presentation[@"samples"] unsignedIntegerValue];
+    if (sampleCount > 0) {
+        [lines addObject:[NSString stringWithFormat:@"ml.video.presentation.buffered_samples=%lu",
+                          (unsigned long)sampleCount]];
+    }
+    if (presentationAvailable) {
+        [lines addObject:[NSString stringWithFormat:@"ml.video.presentation.fps=%.3f",
+                          [presentation[@"fps"] doubleValue]]];
+        [lines addObject:[NSString stringWithFormat:@"ml.video.presentation.frame_interval_p95_ms=%.3f",
+                          [presentation[@"frameP95Ms"] doubleValue]]];
+    }
+    if (waitAvailable) {
+        [lines addObject:[NSString stringWithFormat:@"ml.video.presentation.submit_wait_p95_ms=%.3f",
+                          [presentation[@"waitP95Ms"] doubleValue]]];
     }
 
     if (!state.hasReconnectState) {

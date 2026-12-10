@@ -914,9 +914,55 @@ int main(void) {
               [machineText rangeOfString:@"ml.reconnect.present=no"].location != NSNotFound,
               "a report taken before anything ran says which blocks have nothing to read");
         check([machineText rangeOfString:@"ml.video.frames"].location == NSNotFound &&
+              ![machineText containsString:@"ml.video.measurement_window_ms="] &&
               [machineText rangeOfString:@"ml.reconnect.attempt="].location == NSNotFound,
               "an unmeasured counter is absent rather than zero -- a checker that read "
               "rendered=0 would report a host that sent nothing");
+        check([machineText containsString:@"ml.video.presentation.available=no\n"] &&
+              [machineText containsString:@"ml.video.presentation.wait_available=no\n"] &&
+              ![machineText containsString:@"ml.video.presentation.buffered_samples="] &&
+              ![machineText containsString:@"ml.video.presentation.fps="] &&
+              ![machineText containsString:@"ml.video.presentation.frame_interval_p95_ms="] &&
+              ![machineText containsString:@"ml.video.presentation.submit_wait_p95_ms="],
+              "a report without presentation observations records only availability");
+
+        DiagnosticsFeatureState *presentationState = DiagnosticsFeatureState.new;
+        NSArray<NSString *> *(^presentationLines)(void) = ^{
+            return [DiagnosticsReportBuilder machineStateSectionWithState:presentationState snapshot:nil].lines;
+        };
+        presentationState.actualPresentation = @{@"available": @NO, @"samples": @1,
+                                                 @"fps": @0, @"frameP95Ms": @0, @"waitP95Ms": @0};
+        NSString *partialPresentation = [presentationLines() componentsJoinedByString:@"\n"];
+        check([partialPresentation containsString:@"ml.video.presentation.available=no\n"] &&
+              [partialPresentation containsString:@"ml.video.presentation.buffered_samples=1\n"] &&
+              ![partialPresentation containsString:@"ml.video.presentation.fps="] &&
+              ![partialPresentation containsString:@"ml.video.presentation.frame_interval_p95_ms="] &&
+              ![partialPresentation containsString:@"ml.video.presentation.submit_wait_p95_ms="],
+              "a buffered sample is counted without manufacturing a presentation rate or delay");
+
+        NSMutableDictionary<NSString *, NSNumber *> *observation = [@{
+            @"available": @YES, @"samples": @64, @"fps": @59.95, @"frameP95Ms": @17.25,
+            @"waitAvailable": @NO, @"waitP95Ms": @0
+        } mutableCopy];
+        presentationState.actualPresentation = observation;
+        NSArray<NSString *> *observedPresentation = presentationLines();
+        check([observedPresentation containsObject:@"ml.video.presentation.available=yes"] &&
+              [observedPresentation containsObject:@"ml.video.presentation.buffered_samples=64"] &&
+              [observedPresentation containsObject:@"ml.video.presentation.fps=59.950"] &&
+              [observedPresentation containsObject:@"ml.video.presentation.frame_interval_p95_ms=17.250"] &&
+              [observedPresentation containsObject:@"ml.video.presentation.wait_available=no"] &&
+              ![[observedPresentation componentsJoinedByString:@"\n"]
+                  containsString:@"ml.video.presentation.submit_wait_p95_ms="],
+              "drawable FPS and interval P95 can be measured without a submission wait");
+
+        observation[@"waitAvailable"] = @YES;
+        observation[@"waitP95Ms"] = @2.125;
+        presentationState.actualPresentation = observation;
+        NSArray<NSString *> *timedPresentation = presentationLines();
+        check([timedPresentation containsObject:@"ml.video.presentation.wait_available=yes"] &&
+              [timedPresentation containsObject:@"ml.video.presentation.submit_wait_p95_ms=2.125"],
+              "a measured submit-to-present P95 has its own value");
+
         check([machineText rangeOfString:@"ml.switch.imeLocalComposition=unknown"]
                   .location != NSNotFound,
               "a switch this build never wrote stays unknown in the machine block too");
@@ -942,6 +988,7 @@ int main(void) {
         shape.renderedFrames = 1150;
         shape.renderedFps = 119.4f;
         shape.receivedBytes = 32 * 1024 * 1024;
+        shape.videoMeasurementWindowMs = 1150;
         shape.gitCommit = @"0123456789abcdef0123456789abcdef01234567";
         shape.appVersion = @"1.6.0";
         shape.buildNumber = @"2050";
@@ -974,7 +1021,8 @@ int main(void) {
         check(strict, "every line of the machine block is one key=value with a space-free key"
               " -- the block is data for a checker, not prose");
         check([shaped rangeOfString:@"ml.video.frames.received=1200"].location != NSNotFound &&
-              [shaped rangeOfString:@"ml.video.frames.rendered=1150"].location != NSNotFound,
+              [shaped rangeOfString:@"ml.video.frames.rendered=1150"].location != NSNotFound &&
+              [shaped containsString:@"ml.video.measurement_window_ms=1150\n"],
               "the frame counters are separately addressable, so a checker does not split a "
               "sentence to get a number");
         check([shaped rangeOfString:@"ml.video.format=unknown"].location != NSNotFound,
@@ -1939,6 +1987,9 @@ def main():
           "VIDEO_FORMAT_MASK_AV1" in snapshot,
           "the codec name is decoded from the negotiated format with the same masks the "
           "on-screen stats use")
+    check(scope_block.count("[renderer actualPresentationMetrics]") == 1 and
+          "state.actualPresentation = [renderer actualPresentationMetrics];" in scope_block,
+          "the report takes one snapshot from the drawable presentation observer")
     inventory_builds = read(HID_INVENTORY)
     check("[inventory noteSessionStartedWithDriverName:" in inventory_builds and
           "MLControllerDriverNameForIndex(self.controllerDriver)" in inventory_builds and

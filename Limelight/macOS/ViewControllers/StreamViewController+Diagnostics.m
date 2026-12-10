@@ -149,18 +149,24 @@ static NSString *MLVideoFormatName(int videoFormat) {
     state.pointerState = [pointerState copy];
 
     @try {
-        VideoStats stats = self.streamMan.connection.renderer.videoStats;
-        int videoFormat = self.streamMan.connection.renderer.videoFormat;
-        state.hasVideoStats = (stats.receivedFrames > 0 || stats.decodedFrames > 0 ||
-                               stats.renderedFrames > 0 || stats.receivedBytes > 0);
-        if (state.hasVideoStats) {
-            state.receivedFrames = stats.receivedFrames;
-            state.decodedFrames = stats.decodedFrames;
-            state.renderedFrames = stats.renderedFrames;
-            state.receivedBytes = stats.receivedBytes;
-            state.renderedFps = stats.renderedFps;
-            state.jitterMs = stats.jitterMs;
-            state.videoFormatName = MLVideoFormatName(videoFormat);
+        VideoDecoderRenderer *renderer = self.streamMan.connection.renderer;
+        if (renderer != nil) {
+            VideoStats stats = renderer.videoStats;
+            state.hasVideoStats = (stats.receivedFrames > 0 || stats.decodedFrames > 0 ||
+                                   stats.renderedFrames > 0 || stats.receivedBytes > 0);
+            if (state.hasVideoStats) {
+                state.receivedFrames = stats.receivedFrames;
+                state.decodedFrames = stats.decodedFrames;
+                state.renderedFrames = stats.renderedFrames;
+                state.receivedBytes = stats.receivedBytes;
+                if (stats.measurementStartTimestamp > 0 && stats.lastUpdatedTimestamp > stats.measurementStartTimestamp) {
+                    state.videoMeasurementWindowMs = stats.lastUpdatedTimestamp - stats.measurementStartTimestamp;
+                }
+                state.renderedFps = stats.renderedFps;
+                state.jitterMs = stats.jitterMs;
+                state.videoFormatName = MLVideoFormatName(renderer.videoFormat);
+            }
+            state.actualPresentation = [renderer actualPresentationMetrics];
         }
     } @catch (NSException *exception) {
         // A renderer that cannot be reached leaves the counters absent. Zeroes here would

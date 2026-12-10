@@ -374,7 +374,7 @@ int main(void) { @autoreleasepool {
         s = fresh(edge);
         NSRect idleTab = [s edgeMenuVisibleHandleRectInBounds:s.view.bounds];
         CGFloat idleDepth = MIN(NSWidth(idleTab), NSHeight(idleTab));
-        CHECK(idleDepth >= MLEdgeMenuHandleIdleThickness && idleDepth <= MLEdgeMenuButtonVisiblePeek + 2.0,
+        CHECK(idleDepth == MLEdgeMenuHandleIdleThickness + MLEdgeMenuHandleOuterGap + MLEdgeMenuHandleHitSlop,
               "the idle tab is visible at the dock without reaching into the game");
     }
     // UU-style arrival: the dwell that lights the tab opens the bar outright, the
@@ -476,8 +476,8 @@ int main(void) { @autoreleasepool {
     // of air it floats on, and 2pt of tolerance. Past that the press belongs to whatever
     // sits on the seam -- a HUD, a taskbar -- which used to open the bar instead.
     {
-        CGFloat depth = MLEdgeMenuHandleIdleThickness + 2.0 + MLEdgeMenuHandleHitSlop;
-        CGFloat litDepth = MLEdgeMenuHandleArmedThickness + 2.0 + MLEdgeMenuHandleHitSlop;
+        CGFloat depth = MLEdgeMenuHandleIdleThickness + MLEdgeMenuHandleOuterGap + MLEdgeMenuHandleHitSlop;
+        CGFloat litDepth = MLEdgeMenuHandleArmedThickness + MLEdgeMenuHandleOuterGap + MLEdgeMenuHandleHitSlop;
         s = fresh(MLFreeMouseExitEdgeRight); s.isRemoteDesktopMode = NO;
         [s releaseInputToLocalControlWithCode:@"test" reason:@"explicit"];
         s.edgeSensorIgnoreMotionUntilMs = 0;
@@ -510,6 +510,13 @@ int main(void) { @autoreleasepool {
             s = fresh((MLFreeMouseExitEdge)edge);
             s.view.bounds = windows[w];
             NSRect tab = [s edgeMenuVisibleHandleRectInBounds:windows[w]];
+            CHECK(NSEqualRects(tab, [s collapsedFrameForEdgeMenuPanelInScreenRect:windows[w]]),
+                  "idle panel geometry matches the entire clickable tab");
+            s.edgeMenuHandleArmed = YES;
+            NSRect armedTab = [s edgeMenuVisibleHandleRectInBounds:windows[w]];
+            CHECK(NSEqualRects(armedTab, [s collapsedFrameForEdgeMenuPanelInScreenRect:windows[w]]),
+                  "armed panel geometry follows the enlarged clickable tab");
+            s.edgeMenuHandleArmed = NO;
             NSRect band = [s edgeSensorActivationRectInBounds:windows[w]];
             NSRect overlap = NSIntersectionRect(tab, band);
             CHECK(!NSIsEmptyRect(tab) && !NSIsEmptyRect(band) && overlap.size.width > 0.5 && overlap.size.height > 0.5,
@@ -1245,11 +1252,11 @@ def run_runtime_probe(objc, menu, internal, helpers="", self_test=False):
         '- (void)activateEdgeMenuDockForExitEdge:', '- (BOOL)handleEdgeMenuTemporaryReleaseForEvent:',
         '- (BOOL)openEdgeMenuDockForControlCenterShortcut',
         '- (BOOL)edgeMenuDockEdgeUsesVerticalAxis', '- (CGFloat)resolvedEdgeMenuCoordinateInRect:',
-        '- (NSRect)edgeMenuFrameInRect:', '- (NSRect)edgeMenuInteractionRectInBounds:',
+        '- (NSRect)edgeMenuInteractionRectInBounds:',
         '- (NSRect)expandedFrameForEdgeMenuButtonInBounds:',
         '- (NSRect)frameForCurrentEdgeMenuPanelStateInScreenRect:',
         '- (NSRect)collapsedFrameForEdgeMenuPanelInScreenRect:', '- (NSRect)expandedFrameForEdgeMenuPanelInScreenRect:',
-        '- (NSRect)collapsedFrameForEdgeMenuButtonInBounds:', '- (CGFloat)edgeMenuHandleThickness',
+        '- (CGFloat)edgeMenuHandleThickness',
         '- (NSRect)edgeMenuVisibleHandleRectInBounds:',
     ))
     enums = "\n".join(re.findall(r'typedef NS_ENUM\(NSInteger, (?:MLFreeMouseExitEdge|MLEdgeMenuPhase)\) \{.*?\};', internal, re.S))
