@@ -57,12 +57,20 @@ typedef struct {
     uint32_t videoNextContiguousSequenceNumber;
 } MLVideoDiagnosticSnapshot;
 
+typedef struct {
+    int width;
+    int height;
+    int fps;
+    int bitrateKbps;
+} MLVideoRequest;
+
 @interface Connection : NSOperation <NSStreamDelegate>
 
 // Returns the connection bound to the current thread context, if any.
 + (Connection *)currentConnection;
 
 @property(nonatomic, readonly) VideoDecoderRenderer *renderer;
+@property(nonatomic, readonly) MLVideoRequest videoRequest;
 
 - (id)initWithConfig:(StreamConfiguration *)config
                renderer:(VideoDecoderRenderer *)myRenderer

@@ -149,7 +149,15 @@ static NSString *MLVideoFormatName(int videoFormat) {
     state.pointerState = [pointerState copy];
 
     @try {
-        VideoDecoderRenderer *renderer = self.streamMan.connection.renderer;
+        Connection *connection = self.streamMan.connection;
+        if (connection != nil) {
+            MLVideoRequest request = connection.videoRequest;
+            state.requestedVideoWidth = request.width;
+            state.requestedVideoHeight = request.height;
+            state.requestedVideoFps = request.fps;
+            state.requestedVideoBitrateKbps = request.bitrateKbps;
+        }
+        VideoDecoderRenderer *renderer = connection.renderer;
         if (renderer != nil) {
             VideoStats stats = renderer.videoStats;
             state.hasVideoStats = (stats.receivedFrames > 0 || stats.decodedFrames > 0 ||

@@ -711,6 +711,17 @@ static NSString *MachineParamState(DiagnosticsFeatureParam *param, double effect
                           ? ([pointerPath hasSuffix:@"(absolute)"] ? @"yes" : @"no")
                           : @"unknown"]];
 
+    if (state.requestedVideoWidth > 0 && state.requestedVideoHeight > 0) {
+        [lines addObject:[NSString stringWithFormat:@"ml.video.request.width_px=%d", state.requestedVideoWidth]];
+        [lines addObject:[NSString stringWithFormat:@"ml.video.request.height_px=%d", state.requestedVideoHeight]];
+    }
+    if (state.requestedVideoFps > 0) {
+        [lines addObject:[NSString stringWithFormat:@"ml.video.request.fps=%d", state.requestedVideoFps]];
+    }
+    if (state.requestedVideoBitrateKbps > 0) {
+        [lines addObject:[NSString stringWithFormat:@"ml.video.request.bitrate_kbps=%d", state.requestedVideoBitrateKbps]];
+    }
+
     if (!state.hasVideoStats) {
         [lines addObject:@"ml.video.present=no"];
     } else {
@@ -729,6 +740,10 @@ static NSString *MachineParamState(DiagnosticsFeatureParam *param, double effect
         if (state.videoMeasurementWindowMs > 0) {
             [lines addObject:[NSString stringWithFormat:@"ml.video.measurement_window_ms=%llu",
                               state.videoMeasurementWindowMs]];
+            [lines addObject:[NSString stringWithFormat:@"ml.video.receive.fps=%.3f",
+                              (double)state.receivedFrames * 1000.0 / state.videoMeasurementWindowMs]];
+            [lines addObject:[NSString stringWithFormat:@"ml.video.receive.payload_kbps=%.3f",
+                              (double)state.receivedBytes * 8.0 / state.videoMeasurementWindowMs]];
         }
         [lines addObject:[NSString stringWithFormat:@"ml.video.format=%@",
                           state.videoFormatName.length > 0 ? state.videoFormatName : @"unknown"]];

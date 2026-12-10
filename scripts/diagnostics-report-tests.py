@@ -920,6 +920,8 @@ int main(void) {
               "rendered=0 would report a host that sent nothing");
         check([machineText containsString:@"ml.video.presentation.available=no\n"] &&
               [machineText containsString:@"ml.video.presentation.wait_available=no\n"] &&
+              ![machineText containsString:@"ml.video.request."] &&
+              ![machineText containsString:@"ml.video.receive."] &&
               ![machineText containsString:@"ml.video.presentation.buffered_samples="] &&
               ![machineText containsString:@"ml.video.presentation.fps="] &&
               ![machineText containsString:@"ml.video.presentation.frame_interval_p95_ms="] &&
@@ -930,6 +932,18 @@ int main(void) {
         NSArray<NSString *> *(^presentationLines)(void) = ^{
             return [DiagnosticsReportBuilder machineStateSectionWithState:presentationState snapshot:nil].lines;
         };
+        presentationState.requestedVideoWidth = 1920;
+        presentationState.requestedVideoHeight = 1080;
+        presentationState.requestedVideoFps = 90;
+        presentationState.requestedVideoBitrateKbps = 40000;
+        NSArray<NSString *> *requestedVideo = presentationLines();
+        check([requestedVideo containsObject:@"ml.video.request.width_px=1920"] &&
+              [requestedVideo containsObject:@"ml.video.request.height_px=1080"] &&
+              [requestedVideo containsObject:@"ml.video.request.fps=90"] &&
+              [requestedVideo containsObject:@"ml.video.request.bitrate_kbps=40000"] &&
+              [requestedVideo containsObject:@"ml.video.present=no"] &&
+              [requestedVideo containsObject:@"ml.video.presentation.available=no"],
+              "a connection request is reportable before any frame arrives");
         presentationState.actualPresentation = @{@"available": @NO, @"samples": @1,
                                                  @"fps": @0, @"frameP95Ms": @0, @"waitP95Ms": @0};
         NSString *partialPresentation = [presentationLines() componentsJoinedByString:@"\n"];
@@ -958,7 +972,17 @@ int main(void) {
         observation[@"waitAvailable"] = @YES;
         observation[@"waitP95Ms"] = @2.125;
         presentationState.actualPresentation = observation;
+        presentationState.hasVideoStats = YES;
+        presentationState.receivedFrames = 36;
+        presentationState.receivedBytes = 937500;
+        presentationState.videoMeasurementWindowMs = 1000;
         NSArray<NSString *> *timedPresentation = presentationLines();
+        check([timedPresentation containsObject:@"ml.video.request.fps=90"] &&
+              [timedPresentation containsObject:@"ml.video.request.bitrate_kbps=40000"] &&
+              [timedPresentation containsObject:@"ml.video.receive.fps=36.000"] &&
+              [timedPresentation containsObject:@"ml.video.receive.payload_kbps=7500.000"] &&
+              [timedPresentation containsObject:@"ml.video.presentation.fps=59.950"],
+              "a single report separates requested, received and actually presented rates");
         check([timedPresentation containsObject:@"ml.video.presentation.wait_available=yes"] &&
               [timedPresentation containsObject:@"ml.video.presentation.submit_wait_p95_ms=2.125"],
               "a measured submit-to-present P95 has its own value");
@@ -1990,6 +2014,10 @@ def main():
     check(scope_block.count("[renderer actualPresentationMetrics]") == 1 and
           "state.actualPresentation = [renderer actualPresentationMetrics];" in scope_block,
           "the report takes one snapshot from the drawable presentation observer")
+    check("Connection *connection = self.streamMan.connection;" in scope_block and
+          "MLVideoRequest request = connection.videoRequest;" in scope_block and
+          "VideoDecoderRenderer *renderer = connection.renderer;" in scope_block,
+          "requested video and renderer observations belong to the same connection")
     inventory_builds = read(HID_INVENTORY)
     check("[inventory noteSessionStartedWithDriverName:" in inventory_builds and
           "MLControllerDriverNameForIndex(self.controllerDriver)" in inventory_builds and
