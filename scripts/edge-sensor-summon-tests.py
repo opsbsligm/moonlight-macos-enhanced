@@ -21,7 +21,8 @@ vc=root/'Limelight/macOS/ViewControllers'
 mouse=(vc/'StreamViewController+MouseCapture.m').read_text()
 menu=(vc/'StreamViewController+MenuUI.m').read_text()
 internal=(vc/'StreamViewController_Internal.h').read_text()
-run_runtime_probe(mouse,menu,internal,self_test='--self-test' in sys.argv)
+edgeui=(vc/'MLEdgeMenuUI.m').read_text()
+run_runtime_probe(mouse, menu, internal, edgeui, self_test='--self-test' in sys.argv)
 band=re.search(r'MLEdgeSensorBandWidth = ([0-9.]+)', internal)
 assert band and 8.0 <= float(band.group(1)) <= 16.0, 'summon band must stay findable after release without growing into the old 24pt regression'
 # The locked-mode slam gesture is deleted, not tuned. Out-and-back-and-out motion inside
@@ -221,7 +222,6 @@ assert 'currentStreamHealthBadgeText' in ensure, \
 # matrix read that as "the handle is gone" while the app still had it). The
 # panel owns its geometry and opts out of that one clamp; a future refactor
 # that drops the opt-out silently re-breaks top docking.
-edgeui=(vc/'MLEdgeMenuUI.m').read_text()
 assert 'constrainFrameRect:(NSRect)frame toScreen:' in edgeui, \
     'the edge panel lost its menu-bar clamp opt-out: a top-docked handle gets cut in half again'
 

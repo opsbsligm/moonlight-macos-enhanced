@@ -18,6 +18,7 @@ def method(source, signature):
 
 HARNESS = r'''
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
 #include <math.h>
 // Production edge-control methods call the semantic event emitter; the probe
 // only replays pointer/state logic, so a no-op stand-in keeps -Werror clean.
@@ -50,7 +51,14 @@ static NSMutableArray<NSString *> *ProbeLogLines;
 #define BUTTON_LEFT 1
 #define BUTTON_RIGHT 3
 __CONSTANTS__
-__HELPERS__
+__NATIVE_HANDLE__
+@interface ProbeHandleParent : NSView
+@property NSInteger forwarded;
+@end
+@implementation ProbeHandleParent
+- (void)mouseDown:(NSEvent *)event { self.forwarded++; }
+- (void)mouseUp:(NSEvent *)event { self.forwarded++; }
+@end
 @interface Motion : NSObject
 @property CGFloat deltaX, deltaY;
 @property NSInteger buttonNumber;
@@ -295,9 +303,47 @@ static void waitForDwell(void) {
 #define CHECK(x, label) do { count++; if (!(x)) { failures++; printf("FAIL %s\n", label); } } while (0)
 
 static void fire(NSTimer *timer) { [timer fire]; [timer invalidate]; }
+static NSEvent *mouseButtonEvent(NSEventType type, NSPoint location) {
+    return [NSEvent mouseEventWithType:type location:location modifierFlags:0 timestamp:0
+                         windowNumber:0 context:nil eventNumber:0 clickCount:1
+                             pressure:type == NSEventTypeLeftMouseDown ? 1.0 : 0.0];
+}
+
 int main(void) { @autoreleasepool {
     int failures = 0, count = 0;
     CFRunLoopAddCommonMode(CFRunLoopGetMain(), (__bridge CFStringRef)NSEventTrackingRunLoopMode);
+    ProbeHandleParent *parent = [[ProbeHandleParent alloc] initWithFrame:NSMakeRect(0, 0, 200, 160)];
+    MLEdgeMenuHandleView *nativeTab = [[MLEdgeMenuHandleView alloc] initWithFrame:NSMakeRect(171, 52, 18, 48)];
+    [parent addSubview:nativeTab];
+    nativeTab.nextResponder = parent;
+    nativeTab.compactAppearance = YES;
+    nativeTab.dockEdge = MLFreeMouseExitEdgeRight;
+    NSPoint insidePoint = [nativeTab convertPoint:NSMakePoint(9, 24) toView:nil];
+    NSPoint outsidePoint = [nativeTab convertPoint:NSMakePoint(-1, 24) toView:nil];
+    NSEvent *insidePress = mouseButtonEvent(NSEventTypeLeftMouseDown, insidePoint);
+    NSEvent *insideRelease = mouseButtonEvent(NSEventTypeLeftMouseUp, insidePoint);
+    NSEvent *outsideRelease = mouseButtonEvent(NSEventTypeLeftMouseUp, outsidePoint);
+    __block NSInteger activations = 0;
+    nativeTab.activationHandler = ^(NSEvent *event) { activations++; };
+    CHECK([nativeTab hitTest:NSMakePoint(180, 76)] == nativeTab, "native clipped handle takes the visible click");
+    CHECK([nativeTab hitTest:NSMakePoint(170, 76)] == nil, "native clipped handle has no hit area to its side");
+    [nativeTab mouseUp:insideRelease];
+    CHECK(activations == 0, "native orphan release opens nothing");
+    [nativeTab mouseDown:insidePress];
+    CHECK(activations == 0, "native press stays local without opening");
+    [nativeTab mouseUp:insideRelease];
+    [nativeTab mouseUp:insideRelease];
+    CHECK(activations == 1, "native press opens exactly once on a matching release");
+    [nativeTab mouseDown:insidePress];
+    [nativeTab mouseUp:outsideRelease];
+    CHECK(activations == 1, "a native release outside the handle cancels the click");
+    [nativeTab mouseDown:insidePress];
+    nativeTab.hidden = YES;
+    nativeTab.hidden = NO;
+    [nativeTab mouseUp:insideRelease];
+    CHECK(activations == 1, "a hidden native handle cannot complete a stale press when shown again");
+    CHECK(parent.forwarded == 0, "the native handle never passes its button events to the next responder");
+
     Sensor *s;
     NSSize sizes[] = {{640,480},{1280,720},{1920,1080},{2560,1440},{3840,2160},{3440,1440},{1080,1920},{160,120}};
     for (int size = 0; size < 8; size++) for (int edge = 1; edge <= 4; edge++) {
@@ -352,12 +398,7 @@ int main(void) { @autoreleasepool {
             fire(s.edgeSensorDwellTimer);
             CHECK(s.edgeMenuHandleArmed && !s.expanded, "arrival at the edge lights the tab instead of opening the bar");
             CHECK(s.isMouseCaptured && !s.edgeMenuTemporaryReleaseActive, "lighting the tab leaves the pointer with the game");
-            // The collapsed panel stays clickable on purpose: a hitTest that returns nil
-            // only hands the event to the panel's content view, it does not push the
-            // click through to the stream. Stream protection for the collapsed tab is
-            // MLEdgeMenuHandleView's compact hit rect - the drawn strip plus its own
-            // slop - which this probe pins statically in the entry script.
-            CHECK(!s.edgeMenuPanel.ignoresMouseEvents, "an armed tab stays clickable; only the handle's narrow hit rect keeps the stream protected");
+            CHECK(!s.edgeMenuPanel.ignoresMouseEvents, "an armed tab stays clickable within the narrow panel");
             CHECK([ProbeLog countMatching:@"Edge controls opened"] == 0, "lighting the tab opens nothing it could report");
             NSRect litTab = [s edgeMenuVisibleHandleRectInBounds:s.view.bounds];
             CHECK(MIN(NSWidth(litTab), NSHeight(litTab)) > idleDepth,
@@ -1210,7 +1251,7 @@ int main(void) { @autoreleasepool {
 } }
 '''
 
-def run_runtime_probe(objc, menu, internal, helpers="", self_test=False):
+def run_runtime_probe(objc, menu, internal, edgeui, self_test=False):
     signatures = [
         '- (void)resetEdgeSensorSummonState', '- (void)resetEdgeSensorPointerState',
         '- (BOOL)edgeSensorPointIsInHoverRegion:', '- (BOOL)edgeSensorPointIsOnVisibleHandle:',
@@ -1261,13 +1302,17 @@ def run_runtime_probe(objc, menu, internal, helpers="", self_test=False):
     ))
     enums = "\n".join(re.findall(r'typedef NS_ENUM\(NSInteger, (?:MLFreeMouseExitEdge|MLEdgeMenuPhase)\) \{.*?\};', internal, re.S))
     constants = "\n".join(re.findall(r'static (?:CGFloat|NSTimeInterval|NSUInteger) const (?:MLEdgeSensor\w+|MLEdgeMenu\w+) = .*?;', internal))
-    source = HARNESS.replace('__CONSTANTS__', enums + "\n" + constants).replace('__HELPERS__', '')
+    handle_interface = re.search(r'@interface MLEdgeMenuHandleView : NSView\b.*?@end', internal, re.S).group()
+    handle_implementation = re.search(r'@implementation MLEdgeMenuHandleView\b.*?@end', edgeui, re.S).group()
+    source = HARNESS.replace('__CONSTANTS__', enums + "\n" + constants)
     cc, sdk = clang_and_sdk('edge controls runtime')
     with tempfile.TemporaryDirectory() as tmp:
-        def run(body):
+        def run(body, handle=handle_implementation):
             path=Path(tmp)/'edge.m'; binary=Path(tmp)/'edge'
-            path.write_text(source.replace('__METHODS__',body))
-            subprocess.run([cc,'-fobjc-arc','-Wall','-Werror','-Wno-unused-variable','-isysroot',sdk,'-framework','AppKit',str(path),'-o',str(binary)],check=True)
+            path.write_text(source.replace('__METHODS__',body).replace(
+                '__NATIVE_HANDLE__', handle_interface + "\n" + handle))
+            subprocess.run([cc,'-fobjc-arc','-Wall','-Werror','-Wno-unused-variable','-isysroot',sdk,
+                            '-framework','AppKit','-framework','QuartzCore',str(path),'-o',str(binary)],check=True)
             return subprocess.run([str(binary)],capture_output=True,text=True,timeout=45)
         result=run(methods); print(result.stdout,end=''); assert result.returncode==0,result.stderr
         if self_test:
@@ -1323,6 +1368,16 @@ def run_runtime_probe(objc, menu, internal, helpers="", self_test=False):
                 assert before in methods,label
                 assert run(methods.replace(before,after)).returncode!=0,label
                 print('PASS negative control: '+label)
+            press = '_pressActive = YES;'
+            assert handle_implementation.count(press) == 1
+            native_mutations = [
+                ('native press stays local without opening', 'if (self.activationHandler) self.activationHandler(event);'),
+                ('the native handle never passes its button events to the next responder', '[super mouseDown:event];'),
+            ]
+            for label, regression in native_mutations:
+                result = run(methods, handle_implementation.replace(press, press + ' ' + regression))
+                assert result.returncode != 0 and 'FAIL ' + label in result.stdout, label
+                print('PASS native negative control: ' + label)
 
 
 if __name__ == "__main__":
