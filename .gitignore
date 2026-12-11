@@ -38,6 +38,9 @@ Packages/repositories/
 xcframeworks/
 Packages/OpenSSL.xcframework/
 xcframeworks.zip
+/moonlight-native-frameworks.cdx.json
+/gl-dependency-scanning-report.json
+/gl-sbom-sbom-scanner.cdx.json
 
 # Local symlink to OpenSSL headers (build artifact, not source)
 libs/

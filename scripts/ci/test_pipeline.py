@@ -249,7 +249,7 @@ class PipelineTests(Sandbox):
         return run("bash", "-c", "\n".join(CI[name]["script"]),
                    cwd=self.root, env=self.env, check=False)
 
-    def build_fixture(self, code=0, version_code=0):
+    def build_fixture(self, code=0, version_code=0, inventory_code=0):
         executable(self.root / "Limelight/build-number.sh",
                    "#!/bin/sh\nprintf '123\\n'\nexit %d\n" % version_code)
         executable(self.bin / "xcodebuild",
@@ -262,6 +262,10 @@ class PipelineTests(Sandbox):
                    "#!/bin/sh\nmkdir -p libs/openssl\n"
                    "printf 'stub evp\n' > libs/openssl/evp.h\n"
                    "printf 'header links rebuilt\n' > libs-rebuilt\n")
+        executable(self.root / "scripts/ci/native-framework-sbom.py",
+                   "import sys\n"
+                   "assert sys.argv[1:] == ['--verify', 'moonlight-native-frameworks.cdx.json']\n"
+                   f"sys.exit({inventory_code})\n")
         self.env.update(XCODE_PROJECT="Fixture.xcodeproj", XCODE_SCHEME="Fixture",
                         CONFIGURATION="Release", DERIVED_DATA_PATH="build/derivedData")
 
@@ -274,6 +278,11 @@ class PipelineTests(Sandbox):
     def test_successful_build_passes(self):
         self.build_fixture()
         self.assertEqual(self.job("build-app").returncode, 0)
+
+    def test_build_rejects_changed_native_frameworks(self):
+        self.build_fixture(inventory_code=1)
+        self.assertNotEqual(self.job("build-app").returncode, 0)
+        self.assertFalse((self.root / "build-arguments").exists())
 
     def test_build_app_rebuilds_the_gitignored_header_links(self):
         # Pipeline 1449 (job 10544): download-deps uploads xcframeworks/ and
