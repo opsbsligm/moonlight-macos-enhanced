@@ -183,6 +183,10 @@ download-deps:
         - scripts/download-frameworks.sh
         - scripts/build-openssl-framework.sh
       prefix: "frameworks-${DEPS_VERSION}"
+    # The previous key has the same three media bundles. Its OpenSSL 3.6.0
+    # fails the version check and must be rebuilt before publishing artifacts.
+    fallback_keys:
+      - "frameworks-3.6.0001-508ddc8cb75e021aecc06e34e7bb88745e91de11"
     paths:
       - xcframeworks/
       - Packages/OpenSSL.xcframework/

@@ -34,6 +34,7 @@ LIBS_DIR="${PROJECT_DIR}/libs"
 XCFRAMEWORKS_URL="https://github.com/coofdy/moonlight-mobile-deps/releases/download/latest/moonlight-apple-xcframeworks.zip"
 OPENSSL_VERSION="3.5.10"
 OPENSSL_URL="https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
+OPENSSL_MIRROR="https://mirrors.nju.edu.cn/slackware/slackware-current/source/n/openssl/openssl-${OPENSSL_VERSION}.tar.gz"
 OPENSSL_SHA256="809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
 
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/moonlight-deps.XXXXXX")
@@ -84,9 +85,14 @@ verify_archive() {
 # opens rather than one that merely paused, abandon a transfer that has stalled, and
 # re-fetch an archive that arrives incomplete.
 fetch_archive() {
-  local url="$1" out="$2" expected="${3:-}" attempt
+  local url="$1" out="$2" expected="${3:-}" mirror="${4:-}" attempt
+  [[ -z "$mirror" || "$expected" =~ ^[a-f0-9]{64}$ ]] || return 1
   for attempt in 1 2 3; do
-    if curl -L --fail --connect-timeout 15 --max-time 180 \
+    # Use the same digest and retry budget even if the release CDN stalls.
+    if [[ "$attempt" -gt 1 && -n "$mirror" ]]; then
+      url="$mirror"
+    fi
+    if curl -L --fail --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180 \
          --speed-limit 1024 --speed-time 60 \
          --retry 0 -o "$out" "$url" && verify_archive "$out" "$expected"; then
       return 0
@@ -146,16 +152,20 @@ openssl_headers_match() {
 }
 
 openssl_bundle_ready() {
-  local path="$1" headers binary
+  local path="$1" headers binary arch
   [[ -f "$path/Info.plist" ]] || return 1
   headers=$(first_openssl_headers "$path") || return 1
   openssl_headers_match "$headers" "$OPENSSL_VERSION" || return 1
   binary="${headers%/Headers}/OpenSSL"
-  [[ -f "$binary" ]] && xcrun lipo -verify_arch x86_64 arm64 "$binary" && \
-    strings -a "$binary" | awk -v expected="$OPENSSL_VERSION" '
+  [[ -f "$binary" ]] || return 1
+  # Some Xcode lipo versions treat a second architecture as a second input.
+  for arch in x86_64 arm64; do
+    xcrun lipo "$binary" -verify_arch "$arch" || return 1
+    strings -arch "$arch" -a "$binary" | awk -v expected="$OPENSSL_VERSION" '
       $1 == "OpenSSL" && $2 == expected { found = 1 }
       END { exit !found }
-    '
+    ' || return 1
+  done
 }
 
 # moonlight-common includes <openssl/*.h> while the vendored umbrella headers
@@ -288,6 +298,22 @@ if [[ "${1:-}" == "--self-test" ]]; then
   tar -czf "$case_dir/source.tar.gz" -C "$case_dir/payload" inner
   verified_sha=$(shasum -a 256 "$case_dir/source.tar.gz")
   verify_archive "$case_dir/source.tar.gz" "${verified_sha%% *}" || fail "self-test: rejected verified source"
+  (
+    # Offline fixture. A bad first response must never bypass verification.
+    curl() {
+      case "${!#}" in
+        https://primary.invalid/*) cat "$case_dir/good.zip" > "$out" ;;
+        https://mirror.invalid/*) cat "$case_dir/source.tar.gz" > "$out" ;;
+        *) return 1 ;;
+      esac
+    }
+    fetched="$case_dir/fetched.tar.gz"
+    fetch_archive https://primary.invalid/src "$fetched" "" https://mirror.invalid/src && \
+      fail "self-test: allowed an unpinned mirror"
+    fetch_archive https://primary.invalid/src "$fetched" "${verified_sha%% *}" https://mirror.invalid/src || \
+      fail "self-test: rejected verified mirror after a corrupt first response"
+    cmp "$fetched" "$case_dir/source.tar.gz" || fail "self-test: incorrect fallback archive"
+  ) || fail "self-test: mirror verification failed"
   if verify_archive "$case_dir/source.tar.gz" invalid-checksum; then
     fail "self-test: accepted source with a mismatched checksum"
   fi
@@ -318,7 +344,7 @@ else
   mkdir -p "${OPENSSL_DIR%/*}"
   OPENSSL_WORK_DIR=$(mktemp -d "${OPENSSL_DIR%/*}/.openssl-build.XXXXXX")
   archive="$OPENSSL_WORK_DIR/openssl-source.tar.gz"
-  fetch_archive "$OPENSSL_URL" "$archive" "$OPENSSL_SHA256" || \
+  fetch_archive "$OPENSSL_URL" "$archive" "$OPENSSL_SHA256" "$OPENSSL_MIRROR" || \
     fail "could not retrieve the verified OpenSSL $OPENSSL_VERSION source archive"
   bash "$SCRIPT_DIR/build-openssl-framework.sh" "$archive" "$OPENSSL_VERSION" "$OPENSSL_WORK_DIR"
   incoming="$OPENSSL_WORK_DIR/OpenSSL.xcframework"
