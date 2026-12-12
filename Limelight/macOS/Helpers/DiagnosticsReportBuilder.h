@@ -65,7 +65,6 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic) uint64_t receivedBytes;
 @property (nonatomic) uint64_t videoMeasurementWindowMs;
 @property (nonatomic) uint64_t videoMeasurementAgeMs;
-@property (nonatomic) float renderedFps;
 @property (nonatomic) float jitterMs;
 @property (nonatomic, copy, nullable) NSString *videoFormatName;
 @property (nonatomic, copy, nullable) NSDictionary<NSString *, NSNumber *> *actualPresentation;

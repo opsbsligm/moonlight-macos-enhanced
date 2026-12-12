@@ -795,7 +795,7 @@ int main(void) {
         tuned.receivedFrames = 1200;
         tuned.decodedFrames = 1198;
         tuned.renderedFrames = 1150;
-        tuned.renderedFps = 119.4f;
+        tuned.videoMeasurementWindowMs = 9632;
         tuned.jitterMs = 2.5f;
         tuned.receivedBytes = 32 * 1024 * 1024;
         tuned.videoFormatName = @"HEVC";
@@ -978,6 +978,7 @@ int main(void) {
         presentationState.videoMeasurementWindowMs = 1;
         NSString *firstFrame = [presentationLines() componentsJoinedByString:@"\n"];
         check([firstFrame containsString:@"ml.video.frames.received=1\n"] &&
+              ![firstFrame containsString:@"ml.video.fps="] &&
               ![firstFrame containsString:@"ml.video.receive."] &&
               ![firstFrame containsString:@"ml.video.measurement_window_ms="],
               "one frame in the first millisecond cannot establish a receive rate");
@@ -997,14 +998,27 @@ int main(void) {
         check([timedPresentation containsObject:@"ml.video.presentation.wait_available=yes"] &&
               [timedPresentation containsObject:@"ml.video.presentation.submit_wait_p95_ms=2.125"],
               "a measured submit-to-present P95 has its own value");
+        presentationState.renderedFrames = 60;
+        presentationState.videoMeasurementWindowMs = 3000;
+        NSString *longWindow = [[DiagnosticsReportBuilder featureStateSectionWithState:presentationState]
+                                .lines componentsJoinedByString:@"\n"];
+        check([presentationLines() containsObject:@"ml.video.fps=20.0"] &&
+              [longWindow containsString:@"rendered=60 fps=20.0 "],
+              "render submissions use the elapsed duration in both report formats");
         presentationState.videoMeasurementAgeMs = 1501;
         NSString *staleReceive = [presentationLines() componentsJoinedByString:@"\n"];
         check([staleReceive containsString:@"ml.video.receive.fresh=no\n"] &&
+              [staleReceive containsString:@"ml.video.frames.rendered=60\n"] &&
+              ![staleReceive containsString:@"ml.video.fps="] &&
               [staleReceive containsString:@"ml.video.measurement_age_ms=1501\n"] &&
               ![staleReceive containsString:@"ml.video.receive.fps="] &&
               ![staleReceive containsString:@"ml.video.receive.payload_kbps="] &&
               [staleReceive containsString:@"ml.video.presentation.fps=59.950\n"],
               "stale receive rates expire independently of drawable presentation");
+        NSString *staleDetail = [[DiagnosticsReportBuilder featureStateSectionWithState:presentationState]
+                                 .lines componentsJoinedByString:@"\n"];
+        check([staleDetail containsString:@"rendered=60 fps=unavailable "],
+              "old render counts remain inspectable without implying a live rate");
 
         check([machineText rangeOfString:@"ml.switch.imeLocalComposition=unknown"]
                   .location != NSNotFound,
@@ -1029,7 +1043,6 @@ int main(void) {
         shape.hasVideoStats = YES;
         shape.receivedFrames = 1200;
         shape.renderedFrames = 1150;
-        shape.renderedFps = 119.4f;
         shape.receivedBytes = 32 * 1024 * 1024;
         shape.videoMeasurementWindowMs = 1150;
         shape.gitCommit = @"0123456789abcdef0123456789abcdef01234567";
@@ -1294,7 +1307,7 @@ int main(void) {
         acceptance.decodedFrames = 11980;
         acceptance.renderedFrames = 11900;
         acceptance.receivedBytes = 1073741824;
-        acceptance.renderedFps = 119.4f;
+        acceptance.videoMeasurementWindowMs = 99665;
         acceptance.jitterMs = 2.1f;
         acceptance.videoFormatName = @"HEVC";
         acceptance.hasReconnectState = YES;

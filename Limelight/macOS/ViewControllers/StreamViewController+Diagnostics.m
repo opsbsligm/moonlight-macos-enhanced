@@ -178,7 +178,6 @@ static NSString *MLVideoFormatName(int videoFormat) {
                 state.decodedFrames = stats.decodedFrames;
                 state.renderedFrames = stats.renderedFrames;
                 state.receivedBytes = stats.receivedBytes;
-                state.renderedFps = stats.renderedFps;
                 state.jitterMs = stats.jitterMs;
                 state.videoFormatName = MLVideoFormatName(renderer.videoFormat);
             }
