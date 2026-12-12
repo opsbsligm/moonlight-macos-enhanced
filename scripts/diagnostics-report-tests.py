@@ -973,12 +973,23 @@ int main(void) {
         observation[@"waitP95Ms"] = @2.125;
         presentationState.actualPresentation = observation;
         presentationState.hasVideoStats = YES;
+        presentationState.receivedFrames = 1;
+        presentationState.receivedBytes = 9000;
+        presentationState.videoMeasurementWindowMs = 1;
+        NSString *firstFrame = [presentationLines() componentsJoinedByString:@"\n"];
+        check([firstFrame containsString:@"ml.video.frames.received=1\n"] &&
+              ![firstFrame containsString:@"ml.video.receive."] &&
+              ![firstFrame containsString:@"ml.video.measurement_window_ms="],
+              "one frame in the first millisecond cannot establish a receive rate");
         presentationState.receivedFrames = 36;
         presentationState.receivedBytes = 937500;
         presentationState.videoMeasurementWindowMs = 1000;
+        presentationState.videoMeasurementAgeMs = 1500;
         NSArray<NSString *> *timedPresentation = presentationLines();
         check([timedPresentation containsObject:@"ml.video.request.fps=90"] &&
               [timedPresentation containsObject:@"ml.video.request.bitrate_kbps=40000"] &&
+              [timedPresentation containsObject:@"ml.video.measurement_age_ms=1500"] &&
+              [timedPresentation containsObject:@"ml.video.receive.fresh=yes"] &&
               [timedPresentation containsObject:@"ml.video.receive.fps=36.000"] &&
               [timedPresentation containsObject:@"ml.video.receive.payload_kbps=7500.000"] &&
               [timedPresentation containsObject:@"ml.video.presentation.fps=59.950"],
@@ -986,6 +997,14 @@ int main(void) {
         check([timedPresentation containsObject:@"ml.video.presentation.wait_available=yes"] &&
               [timedPresentation containsObject:@"ml.video.presentation.submit_wait_p95_ms=2.125"],
               "a measured submit-to-present P95 has its own value");
+        presentationState.videoMeasurementAgeMs = 1501;
+        NSString *staleReceive = [presentationLines() componentsJoinedByString:@"\n"];
+        check([staleReceive containsString:@"ml.video.receive.fresh=no\n"] &&
+              [staleReceive containsString:@"ml.video.measurement_age_ms=1501\n"] &&
+              ![staleReceive containsString:@"ml.video.receive.fps="] &&
+              ![staleReceive containsString:@"ml.video.receive.payload_kbps="] &&
+              [staleReceive containsString:@"ml.video.presentation.fps=59.950\n"],
+              "stale receive rates expire independently of drawable presentation");
 
         check([machineText rangeOfString:@"ml.switch.imeLocalComposition=unknown"]
                   .location != NSNotFound,
@@ -2018,6 +2037,13 @@ def main():
           "MLVideoRequest request = connection.videoRequest;" in scope_block and
           "VideoDecoderRenderer *renderer = connection.renderer;" in scope_block,
           "requested video and renderer observations belong to the same connection")
+    renderer = read("Limelight/Stream/VideoDecoderRenderer.m")
+    check(renderer.count("self.completedVideoStats =") == 2 and
+          "self.completedVideoStats = (VideoStats){0};" in renderer and
+          "self.completedVideoStats = completedStats;" in renderer and
+          "VideoStats stats = renderer.completedVideoStats;" in scope_block and
+          "state.videoMeasurementAgeMs = nowMs - stats.lastUpdatedTimestamp;" in scope_block,
+          "only the closed window feeds receive rates, and setup clears it for the next stream")
     inventory_builds = read(HID_INVENTORY)
     check("[inventory noteSessionStartedWithDriverName:" in inventory_builds and
           "MLControllerDriverNameForIndex(self.controllerDriver)" in inventory_builds and

@@ -159,7 +159,18 @@ static NSString *MLVideoFormatName(int videoFormat) {
         }
         VideoDecoderRenderer *renderer = connection.renderer;
         if (renderer != nil) {
-            VideoStats stats = renderer.videoStats;
+            VideoStats stats = renderer.completedVideoStats;
+            if (stats.lastUpdatedTimestamp == 0) {
+                // Startup counters are useful, but a partial window cannot establish a rate.
+                stats = renderer.videoStats;
+            } else {
+                uint64_t nowMs = LiGetMillis();
+                if (stats.measurementStartTimestamp > 0 && stats.lastUpdatedTimestamp > stats.measurementStartTimestamp &&
+                    nowMs >= stats.lastUpdatedTimestamp) {
+                    state.videoMeasurementWindowMs = stats.lastUpdatedTimestamp - stats.measurementStartTimestamp;
+                    state.videoMeasurementAgeMs = nowMs - stats.lastUpdatedTimestamp;
+                }
+            }
             state.hasVideoStats = (stats.receivedFrames > 0 || stats.decodedFrames > 0 ||
                                    stats.renderedFrames > 0 || stats.receivedBytes > 0);
             if (state.hasVideoStats) {
@@ -167,9 +178,6 @@ static NSString *MLVideoFormatName(int videoFormat) {
                 state.decodedFrames = stats.decodedFrames;
                 state.renderedFrames = stats.renderedFrames;
                 state.receivedBytes = stats.receivedBytes;
-                if (stats.measurementStartTimestamp > 0 && stats.lastUpdatedTimestamp > stats.measurementStartTimestamp) {
-                    state.videoMeasurementWindowMs = stats.lastUpdatedTimestamp - stats.measurementStartTimestamp;
-                }
                 state.renderedFps = stats.renderedFps;
                 state.jitterMs = stats.jitterMs;
                 state.videoFormatName = MLVideoFormatName(renderer.videoFormat);

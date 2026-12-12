@@ -737,13 +737,20 @@ static NSString *MachineParamState(DiagnosticsFeatureParam *param, double effect
         // Raw bytes rather than the MiB the prose block prints: a checker grading a bandwidth
         // claim must not have to reproduce a division that was only ever meant to be readable.
         [lines addObject:[NSString stringWithFormat:@"ml.video.bytes=%llu", state.receivedBytes]];
-        if (state.videoMeasurementWindowMs > 0) {
+        if (state.videoMeasurementWindowMs >= 1000) {
             [lines addObject:[NSString stringWithFormat:@"ml.video.measurement_window_ms=%llu",
                               state.videoMeasurementWindowMs]];
-            [lines addObject:[NSString stringWithFormat:@"ml.video.receive.fps=%.3f",
-                              (double)state.receivedFrames * 1000.0 / state.videoMeasurementWindowMs]];
-            [lines addObject:[NSString stringWithFormat:@"ml.video.receive.payload_kbps=%.3f",
-                              (double)state.receivedBytes * 8.0 / state.videoMeasurementWindowMs]];
+            [lines addObject:[NSString stringWithFormat:@"ml.video.measurement_age_ms=%llu",
+                              state.videoMeasurementAgeMs]];
+            // Match the stream health observer's maximum age for a fresh window.
+            BOOL fresh = state.videoMeasurementAgeMs <= 1500;
+            [lines addObject:[NSString stringWithFormat:@"ml.video.receive.fresh=%@", ReportYesNo(fresh)]];
+            if (fresh) {
+                [lines addObject:[NSString stringWithFormat:@"ml.video.receive.fps=%.3f",
+                                  (double)state.receivedFrames * 1000.0 / state.videoMeasurementWindowMs]];
+                [lines addObject:[NSString stringWithFormat:@"ml.video.receive.payload_kbps=%.3f",
+                                  (double)state.receivedBytes * 8.0 / state.videoMeasurementWindowMs]];
+            }
         }
         [lines addObject:[NSString stringWithFormat:@"ml.video.format=%@",
                           state.videoFormatName.length > 0 ? state.videoFormatName : @"unknown"]];

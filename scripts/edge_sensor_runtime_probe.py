@@ -57,6 +57,7 @@ __NATIVE_HANDLE__
 @end
 @implementation ProbeHandleParent
 - (void)mouseDown:(NSEvent *)event { self.forwarded++; }
+- (void)mouseDragged:(NSEvent *)event { self.forwarded++; }
 - (void)mouseUp:(NSEvent *)event { self.forwarded++; }
 @end
 @interface Motion : NSObject
@@ -342,6 +343,33 @@ int main(void) { @autoreleasepool {
     nativeTab.hidden = NO;
     [nativeTab mouseUp:insideRelease];
     CHECK(activations == 1, "a hidden native handle cannot complete a stale press when shown again");
+    NSPoint movedPoint = NSMakePoint(insidePoint.x + 3, insidePoint.y);
+    NSEvent *moveInside = mouseButtonEvent(NSEventTypeLeftMouseDragged, movedPoint);
+    NSEvent *movedRelease = mouseButtonEvent(NSEventTypeLeftMouseUp, movedPoint);
+    NSMutableArray<NSNumber *> *dragStates = [NSMutableArray array];
+    nativeTab.dragHandler = ^(NSGestureRecognizerState state, NSPoint translation) {
+        [dragStates addObject:@(state)];
+    };
+    [nativeTab mouseDown:insidePress];
+    [nativeTab mouseDragged:moveInside];
+    CHECK(activations == 1 && dragStates.count == 0, "small motion on a compact tab stays local until release");
+    [nativeTab mouseUp:movedRelease];
+    [nativeTab mouseUp:movedRelease];
+    CHECK(activations == 2 && dragStates.count == 0, "a moving compact click activates once inside the tab");
+    [nativeTab mouseDown:insidePress];
+    [nativeTab mouseDragged:mouseButtonEvent(NSEventTypeLeftMouseDragged, outsidePoint)];
+    [nativeTab mouseUp:outsideRelease];
+    CHECK(activations == 2 && dragStates.count == 0, "moving out of a compact tab cancels without a drag");
+    [nativeTab mouseDown:insidePress];
+    nativeTab.compactAppearance = NO;
+    [nativeTab mouseUp:insideRelease];
+    CHECK(activations == 2, "a tab that expanded during a press cannot open the next menu on release");
+    [nativeTab mouseDown:insidePress];
+    [nativeTab mouseDragged:moveInside];
+    [nativeTab mouseUp:movedRelease];
+    NSArray *expectedDrag = @[@(NSGestureRecognizerStateBegan), @(NSGestureRecognizerStateChanged),
+                              @(NSGestureRecognizerStateEnded)];
+    CHECK(activations == 2 && [dragStates isEqualToArray:expectedDrag], "an expanded handle can still be dragged");
     CHECK(parent.forwarded == 0, "the native handle never passes its button events to the next responder");
 
     Sensor *s;

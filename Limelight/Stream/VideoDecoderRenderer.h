@@ -78,6 +78,8 @@ typedef struct {
 @property(nonatomic, assign) void *depacketizerContext;
 
 @property(nonatomic, readonly) VideoStats videoStats;
+/// Last closed receive window. Per-frame decode and render updates cannot refresh it.
+@property(atomic, readonly) VideoStats completedVideoStats;
 /// Independent Metal drawable observations; available=NO means no fresh measured FPS.
 /// Present wait is client submission-to-display time, not input-to-photon latency.
 - (NSDictionary<NSString *, NSNumber *> *)actualPresentationMetrics;

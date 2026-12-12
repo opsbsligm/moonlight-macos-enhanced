@@ -82,6 +82,9 @@
 
 - (void)setCompactAppearance:(BOOL)compactAppearance {
     if (_compactAppearance == compactAppearance) return;
+    // A release belongs to the control that received the press.
+    _pressActive = NO;
+    _dragStarted = NO;
     _compactAppearance = compactAppearance;
     [self setNeedsLayout:YES];
     [self updateVisualStyle];
@@ -257,15 +260,22 @@
     [super setHidden:hidden];
 }
 
+- (NSPoint)screenPointForMouseEvent:(NSEvent *)event {
+    NSWindow *window = event.window;
+    return window ? [window convertPointToScreen:event.locationInWindow] : event.locationInWindow;
+}
+
 - (void)mouseDown:(NSEvent *)event {
     _pressActive = YES;
-    _mouseDownPointOnScreen = [NSEvent mouseLocation];
+    _mouseDownPointOnScreen = [self screenPointForMouseEvent:event];
     _dragStarted = NO;
 }
 
 - (void)mouseDragged:(NSEvent *)event {
-    if (!_pressActive || self.hidden) return;
-    NSPoint screenPoint = [NSEvent mouseLocation];
+    // Only the expanded dock can move. Let mouseUp decide whether the
+    // pointer is still inside a compact tab after a little hand motion.
+    if (!_pressActive || self.hidden || self.compactAppearance) return;
+    NSPoint screenPoint = [self screenPointForMouseEvent:event];
     NSPoint translation = NSMakePoint(screenPoint.x - _mouseDownPointOnScreen.x,
                                       screenPoint.y - _mouseDownPointOnScreen.y);
     if (!_dragStarted) {
@@ -286,11 +296,11 @@
 - (void)mouseUp:(NSEvent *)event {
     if (!_pressActive || self.hidden) return;
     _pressActive = NO;
-    NSPoint screenPoint = [NSEvent mouseLocation];
-    NSPoint translation = NSMakePoint(screenPoint.x - _mouseDownPointOnScreen.x,
-                                      screenPoint.y - _mouseDownPointOnScreen.y);
     if (_dragStarted) {
         if (self.dragHandler) {
+            NSPoint screenPoint = [self screenPointForMouseEvent:event];
+            NSPoint translation = NSMakePoint(screenPoint.x - _mouseDownPointOnScreen.x,
+                                              screenPoint.y - _mouseDownPointOnScreen.y);
             self.dragHandler(NSGestureRecognizerStateEnded, translation);
         }
     } else if (self.activationHandler && NSPointInRect([self convertPoint:event.locationInWindow fromView:nil], self.bounds)) {
