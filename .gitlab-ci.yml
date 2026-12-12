@@ -46,7 +46,7 @@ variables:
   XCODE_SCHEME: "Moonlight for macOS"
   CONFIGURATION: "Release"
   # Pinned by download-frameworks.sh; bump here to bust cache.
-  DEPS_VERSION: "3.6.0001"
+  DEPS_VERSION: "3.5.10"
 
 workflow:
   rules: &pipeline_rules
@@ -175,12 +175,13 @@ download-deps:
 
   stage: deps
   tags: [macos]
-  timeout: 15 minutes
+  timeout: 25 minutes
   dependencies: []
   cache:
     key:
       files:
         - scripts/download-frameworks.sh
+        - scripts/build-openssl-framework.sh
       prefix: "frameworks-${DEPS_VERSION}"
     paths:
       - xcframeworks/
