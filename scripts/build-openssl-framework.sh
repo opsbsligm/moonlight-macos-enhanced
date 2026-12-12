@@ -63,7 +63,11 @@ cat > "$slice/Headers/OpenSSL.h" <<'EOF'
 #include <OpenSSL/evp.h>
 #include <OpenSSL/pem.h>
 #include <OpenSSL/pkcs12.h>
+#include <OpenSSL/rand.h>
+#include <OpenSSL/rsa.h>
+#include <OpenSSL/sha.h>
 #include <OpenSSL/ssl.h>
+#include <OpenSSL/x509.h>
 #include <OpenSSL/x509v3.h>
 EOF
 

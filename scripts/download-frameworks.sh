@@ -151,11 +151,24 @@ openssl_headers_match() {
   ' "$header"
 }
 
+# A same-version cache can predate the umbrella fix. Clang needs the headers
+# included directly by the app and moonlight-common to belong to the module.
+OPENSSL_PUBLIC_HEADERS=(evp pem pkcs12 rand rsa sha x509 x509v3)
+openssl_umbrella_ready() {
+  local dir="$1" name
+  [[ -f "$dir/OpenSSL.h" ]] || return 1
+  for name in "${OPENSSL_PUBLIC_HEADERS[@]}"; do
+    [[ -f "$dir/$name.h" ]] || return 1
+    grep -Fxq "#include <OpenSSL/$name.h>" "$dir/OpenSSL.h" || return 1
+  done
+}
+
 openssl_bundle_ready() {
   local path="$1" headers binary arch
   [[ -f "$path/Info.plist" ]] || return 1
   headers=$(first_openssl_headers "$path") || return 1
   openssl_headers_match "$headers" "$OPENSSL_VERSION" || return 1
+  openssl_umbrella_ready "$headers" || return 1
   binary="${headers%/Headers}/OpenSSL"
   [[ -f "$binary" ]] || return 1
   # Some Xcode lipo versions treat a second architecture as a second input.
@@ -268,6 +281,23 @@ if [[ "${1:-}" == "--self-test" ]]; then
   fi
   printf '# define OPENSSL_VERSION_STR "%s"\n' "$OPENSSL_VERSION" > "$found/opensslv.h"
   openssl_headers_match "$found" "$OPENSSL_VERSION" || fail "self-test: rejected pinned OpenSSL headers"
+
+  for name in "${OPENSSL_PUBLIC_HEADERS[@]}"; do
+    touch "$found/$name.h"
+    if [[ "$name" != rand ]]; then
+      printf '#include <OpenSSL/%s.h>\n' "$name" >> "$found/OpenSSL.h"
+    fi
+  done
+  if openssl_umbrella_ready "$found"; then
+    fail "self-test: accepted a cached umbrella missing the rand module"
+  fi
+  printf '#include <OpenSSL/rand.h>\n' >> "$found/OpenSSL.h"
+  openssl_umbrella_ready "$found" || fail "self-test: rejected a complete OpenSSL umbrella"
+  mv "$found/rand.h" "$case_dir/saved-rand.h"
+  if openssl_umbrella_ready "$found"; then
+    fail "self-test: accepted an umbrella referencing an absent header"
+  fi
+  mv "$case_dir/saved-rand.h" "$found/rand.h"
 
   link_openssl_headers "$found" "$case_dir/headers/libs"
   [[ -e "$case_dir/headers/libs/openssl" && -e "$case_dir/headers/libs/OpenSSL" ]] || {
