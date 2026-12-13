@@ -1473,6 +1473,7 @@ typedef struct {
     // Leaf lock. Never hold across decoder, GPU, logger or renderer callbacks.
     os_unfair_lock _statsLock;
     VideoStats _videoStats;
+    VideoStats _completedVideoStats;
     VideoStats _activeWndVideoStats;
     MLSubmitProgress _submitProgress;
     MLActualPresentationState _actualPresentationState;
@@ -2044,6 +2045,16 @@ static void MLRetireDecoder(VTDecompressionSessionRef session CF_CONSUMED)
             (unsigned long long)_actualPresentationState.interpolated,
             (unsigned long long)_actualPresentationState.scaled);
     }
+}
+
+// Consistent copy of the last closed window. Both writers hold _statsLock, so
+// readers must take it too: the snapshot struct is larger than one atomic word.
+- (VideoStats)completedVideoStats
+{
+    os_unfair_lock_lock(&_statsLock);
+    VideoStats stats = _completedVideoStats;
+    os_unfair_lock_unlock(&_statsLock);
+    return stats;
 }
 
 - (VideoStats)videoStats
