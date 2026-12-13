@@ -1970,12 +1970,8 @@ CACHE_SNAPSHOT_BLOCK = """    CVMetalTextureCacheRef cacheSnapshot = NULL;
     }
     id textureCacheLifetime = (__bridge_transfer id)cacheSnapshot;
     if (!_computePipelineState || textureCacheLifetime == nil) {"""
-CACHE_STOP_HANDOFF = """    CVMetalTextureCacheRef retiredCache = NULL;
-    @synchronized(self) {
-        retiredCache = _textureCache;
-        _textureCache = NULL;
-    }
-    if (retiredCache) {"""
+CACHE_STOP_HANDOFF = """        retiredCache = _textureCache;
+        _textureCache = NULL;"""
 
 
 def draw_with_the_shared_pointer(text):
@@ -1987,13 +1983,29 @@ def draw_with_the_shared_pointer(text):
     indent = match.group(1)
     block = "\n".join(indent + line[4:] for line in CACHE_SNAPSHOT_BLOCK.splitlines())
     once(text, block, "the draw cache snapshot")
-    return text.replace(block,
-                        indent + "if (!_computePipelineState || !_textureCache) {", 1)
+    text = text.replace(block, indent + "if (!_computePipelineState || !_textureCache) {", 1)
+    # The minimal indentation fixtures end at the guard. In the real draw,
+    # drop both ARC owners so that the mutation borrows the shared cache.
+    if 'cacheOwner' in text:
+        for old, new in [
+            ('__attribute__((objc_precise_lifetime)) id cacheOwner = nil;', ''),
+            ('cacheOwner = textureCacheLifetime;', ''),
+            ('CVMetalTextureCacheRef textureCache = (__bridge CVMetalTextureCacheRef)cacheOwner;',
+             'CVMetalTextureCacheRef textureCache = _textureCache;'),
+        ]:
+            once(text, old, 'the draw cache owner')
+            text = text.replace(old, new, 1)
+    return text
 
 
 def stop_frees_the_cache_under_a_draw(text):
     once(text, CACHE_STOP_HANDOFF, "the stop cache handoff")
-    return text.replace(CACHE_STOP_HANDOFF, "    if (_textureCache) {", 1)
+    declaration = '    CVMetalTextureCacheRef retiredCache = NULL;\n'
+    release = '    if (retiredCache) CFRelease(retiredCache);'
+    once(text, declaration, 'the retired cache declaration')
+    once(text, release, 'the retired cache release')
+    return text.replace(declaration, '', 1).replace(CACHE_STOP_HANDOFF, '', 1).replace(
+        release, '    if (_textureCache) {\n        CFRelease(_textureCache);\n        _textureCache = NULL;\n    }', 1)
 
 
 SEAL_OF_STAGED_COPY = ('bash "${SCRIPT_DIR}/codesign-bundle.sh" '

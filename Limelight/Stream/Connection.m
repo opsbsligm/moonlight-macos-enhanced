@@ -25,6 +25,8 @@
 #include <limits.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include <time.h>
 
 #include "Limelight.h"
 #include "Limelight-internal.h"
@@ -109,6 +111,20 @@ typedef NS_ENUM(NSInteger, MLAudioRendererBackend) {
     MLAudioRendererBackendEnhanced = 2,
 };
 
+// Per-connection cumulative counters. Each field is independent: a timer tick
+// can straddle a publish or a read. Only the diagnostics timer formats them.
+_Static_assert(ATOMIC_LLONG_LOCK_FREE == 2 && ATOMIC_INT_LOCK_FREE == 2,
+               "Audio callbacks require lock-free counters and cursors");
+typedef struct {
+    _Atomic uint64_t realPackets, plcPackets, fullDrops, decodeErrors;
+    _Atomic uint64_t publishedFrames, paddingFrames;
+    _Atomic uint64_t requestedFrames, copiedFrames, emptyReads, partialReads;
+} MLAudioProgress;
+
+static inline void MLCountAudio(_Atomic uint64_t *value, uint64_t delta) {
+    atomic_fetch_add_explicit(value, delta, memory_order_relaxed);
+}
+
 @interface Connection ()
 #if defined(LI_MIC_CONTROL_START)
 @property (nonatomic, strong) AVAudioEngine* micAudioEngine;
@@ -130,8 +146,10 @@ typedef NS_ENUM(NSInteger, MLAudioRendererBackend) {
 - (BOOL)recreateAudioDecoderWithConfig:(const OPUS_MULTISTREAM_CONFIGURATION *)opusConfig
                                 reason:(NSString *)reason;
 - (BOOL)attempt714DecoderTopologyFallbackAfterDecodeError:(int)decodeError;
-- (BOOL)attempt714PrimaryDecoderReprobeWithSampleData:(char *)sampleData
-                                         sampleLength:(int)sampleLength;
+- (void)attempt714PrimaryDecoderReprobeWithSampleData:(char *)sampleData
+                                         sampleLength:(int)sampleLength
+                                        decodedFrames:(int)decodedFrames
+                                               buffer:(short *)buffer;
 - (void)updateVolume;
 @end
 
@@ -153,18 +171,16 @@ typedef NS_ENUM(NSInteger, MLAudioRendererBackend) {
 
     OpusMSDecoder *_opusDecoder;
     int _audioBufferEntries;
-    // TODO: These indices are read/written across decode and render threads
-    // without memory barriers. On ARM64 this is a data race. Consider migrating
-    // to os_unfair_lock or stdatomic for correctness. Currently works in
-    // practice due to single-producer/single-consumer access patterns.
-    int _audioBufferWriteIndex;
-    int _audioBufferReadIndex;
+    // Single producer and single consumer. Only the owner advances its cursor.
+    _Atomic int _audioBufferWriteIndex;
+    _Atomic int _audioBufferReadIndex;
+    MLAudioProgress _audioProgress;
     int _audioBufferStride;
     int _audioSamplesPerFrame;
     short *_audioCircularBuffer;
 
     int _channelCount;
-    float _audioVolumeMultiplier;
+    _Atomic float _audioVolumeMultiplier;
     NSString *_hostAddress;
     int _currentUpscalingMode;
     StreamConfiguration *_rendererStreamConfig;
@@ -181,7 +197,7 @@ typedef NS_ENUM(NSInteger, MLAudioRendererBackend) {
     NSArray<NSNumber *> *_enhancedAudioEQGains;
     int _audioDeviceChannelCount;
     int _audioRenderChannelCount;
-    MLAudioRendererBackend _audioRendererBackend;
+    _Atomic MLAudioRendererBackend _audioRendererBackend;
     BOOL _audioFocusMuted;
     float _audioFocusLastAppliedVolume;
 
@@ -202,14 +218,14 @@ typedef NS_ENUM(NSInteger, MLAudioRendererBackend) {
     // P1 audio triage: remember when ArInit armed the renderer and whether the
     // host ever sent a sample, so a silent host can be named at 30s instead of
     // letting the underrun warning loop masquerade as the root cause.
-    BOOL _audioEverReceivedTraffic;
+    _Atomic BOOL _audioEverReceivedTraffic;
     uint64_t _audioTrafficArmedTime;
     // The P1 hint above covers a host that is silent from the start. The field session
     // measured the other half of the same family: a host whose audio thread sends a
     // second of samples and then stops, which the render loop reads as a permanent
     // underrun while the client is perfectly healthy. Remember when traffic was last
     // seen so a dead stream can be named on the underrun path, not only the silent one.
-    uint64_t _audioLastTrafficTime;
+    _Atomic uint64_t _audioLastTrafficTime;
     BOOL _audioDecodeThreadPriorityRaised;
     uint64_t _audioDecodeSampleCount;
     uint64_t _audioDecodeFailureCount;
@@ -219,7 +235,7 @@ typedef NS_ENUM(NSInteger, MLAudioRendererBackend) {
     OPUS_MULTISTREAM_CONFIGURATION _audioCurrentDecoderConfig;
     OPUS_MULTISTREAM_CONFIGURATION _audioFallbackDecoderConfig;
     BOOL _hasAudioFallbackDecoderConfig;
-    BOOL _usingAudioFallbackDecoderConfig;
+    _Atomic BOOL _usingAudioFallbackDecoderConfig;
     BOOL _audioPrimaryReprobeAttempted;
 
 #if defined(LI_MIC_CONTROL_START)
@@ -682,11 +698,10 @@ int DrDecoderSetup(int videoFormat, int width, int height, int redrawRate, void*
     if (renderer == nil) {
         return -1;
     }
-    [renderer setupWithVideoFormat:videoFormat
-                         frameRate:redrawRate
-                     upscalingMode:conn->_currentUpscalingMode
-                      streamConfig:conn->_rendererStreamConfig];
-    return 0;
+    return [renderer setupWithVideoFormat:videoFormat
+                                frameRate:redrawRate
+                            upscalingMode:conn->_currentUpscalingMode
+                             streamConfig:conn->_rendererStreamConfig] ? 0 : -1;
 }
 
 void DrStart(void)
@@ -708,17 +723,6 @@ void DrStop(void)
     }
 }
 
-int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
-{
-    // Use the optimized renderer path which includes buffer pooling
-    Connection *conn = CurrentConnection();
-    VideoDecoderRenderer *renderer = ConnectionGetRendererSnapshot(conn);
-    if (conn == nil || renderer == nil) {
-        return DR_OK;
-    }
-    return [renderer submitDecodeUnit:decodeUnit];
-}
-
 int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION originalOpusConfig, void* context, int flags)
 {
     Connection *conn = context ? (__bridge Connection *)context : CurrentConnection();
@@ -735,10 +739,11 @@ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION originalOpusC
     // Initialize the circular buffer
     conn->_audioBufferWriteIndex = conn->_audioBufferReadIndex = 0;
     conn->_audioBufferReadFrameOffset = 0;
+    // dispatch_time_t is opaque and its ticks need not be nanoseconds.
     // P1 audio triage: a fresh session starts silent-unknown; the first sample
     // flips the flag, the 30s check below names a host that never sends any.
     conn->_audioEverReceivedTraffic = NO;
-    conn->_audioTrafficArmedTime = (uint64_t)dispatch_time(DISPATCH_TIME_NOW, 0);
+    conn->_audioTrafficArmedTime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     conn->_audioLastTrafficTime = 0;
     conn->_audioSamplesPerFrame = opusConfig.samplesPerFrame;
     conn->_audioBufferStride = opusConfig.channelCount * opusConfig.samplesPerFrame;
@@ -990,6 +995,7 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
     // while the host simply had no audio playing. Gate both the traffic
     // stamp and the first-traffic note to real samples.
     BOOL isRealTraffic = sampleLength > 0;
+    MLCountAudio(isRealTraffic ? &conn->_audioProgress.realPackets : &conn->_audioProgress.plcPackets, 1);
 
     // P1 audio triage: the first real sample flips the flag. If 30s of silence
     // preceded it (muted device, output unplugged, host restarted), say so once --
@@ -997,7 +1003,7 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
     if (isRealTraffic) {
         if (!conn->_audioEverReceivedTraffic) {
             conn->_audioEverReceivedTraffic = YES;
-            uint64_t elapsedNs = (uint64_t)dispatch_time(DISPATCH_TIME_NOW, 0) - conn->_audioTrafficArmedTime;
+            uint64_t elapsedNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - conn->_audioTrafficArmedTime;
             if (elapsedNs >= 30ull * NSEC_PER_SEC) {
                 Log(LOG_I, @"Host audio traffic arrived after %llds of silence (backend=%d): "
                     @"the earlier underrun warnings were host-side silence, not a client fault",
@@ -1005,10 +1011,8 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
                     (int)conn->_audioRendererBackend);
             }
         }
-        conn->_audioLastTrafficTime = (uint64_t)dispatch_time(DISPATCH_TIME_NOW, 0);
+        conn->_audioLastTrafficTime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     }
-
-    int decodeLen;
 
     if (!conn->_audioDecodeThreadPriorityRaised) {
         int qosResult = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -1023,84 +1027,81 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
         conn->_audioDecodeThreadPriorityRaised = YES;
     }
     
-    // Check if there is space for this sample in the buffer. Again, this can race
-    // but in the worst case, we'll not see the sample callback having consumed a sample.
-    if (conn->_audioBufferEntries == 0 || ((conn->_audioBufferWriteIndex + 1) % conn->_audioBufferEntries) == conn->_audioBufferReadIndex) {
+    if (conn->_audioBufferEntries == 0) return;
+    int write = atomic_load_explicit(&conn->_audioBufferWriteIndex, memory_order_relaxed);
+    int next = (write + 1) % conn->_audioBufferEntries;
+    if (next == atomic_load_explicit(&conn->_audioBufferReadIndex, memory_order_acquire)) {
+        MLCountAudio(&conn->_audioProgress.fullDrops, 1);
         return;
     }
-    
-    decodeLen = opus_multistream_decode(conn->_opusDecoder, (unsigned char *)sampleData, sampleLength,
-                                        (short*)&conn->_audioCircularBuffer[conn->_audioBufferWriteIndex * conn->_audioBufferStride], conn->_audioSamplesPerFrame, 0);
-    if (decodeLen > 0) {
-        if (conn->_audioDecodeSampleCount == 0) {
-            Log(LOG_I, @"Audio decode primed: backend=%d sampleLength=%d decodedFrames=%d channels=%d samplesPerFrame=%d",
-                (int)conn->_audioRendererBackend,
-                sampleLength,
-                decodeLen,
-                conn->_channelCount,
-                conn->_audioSamplesPerFrame);
-        }
-        conn->_audioDecodeSampleCount++;
-        conn->_audioConsecutiveDecodeFailures = 0;
-        if (conn->_usingAudioFallbackDecoderConfig) {
-            conn->_audioFallbackDecodeSuccessCount++;
-            if ([conn attempt714PrimaryDecoderReprobeWithSampleData:sampleData
-                                                      sampleLength:sampleLength]) {
-                return;
-            }
-        }
 
-        // Apply volume adjustment to each audio sample
-        short* buffer = &conn->_audioCircularBuffer[conn->_audioBufferWriteIndex * conn->_audioBufferStride];
-        for (int i = 0; i < decodeLen * conn->_channelCount; i++) {
-            buffer[i] = (short)(buffer[i] * conn->_audioVolumeMultiplier);
-        }
-        
-        // Use a full memory barrier to ensure the circular buffer is written before incrementing the index
-        __sync_synchronize();
-        
-        // This can race with the reader in the sample callback, however this is a benign
-        // race since we'll either read the original value of s_WriteIndex (which is safe,
-        // we just won't consider this sample) or the new value of s_WriteIndex
-        conn->_audioBufferWriteIndex = (conn->_audioBufferWriteIndex + 1) % conn->_audioBufferEntries;
-    } else if (decodeLen < 0) {
+    short *buffer = &conn->_audioCircularBuffer[write * conn->_audioBufferStride];
+    int decodeLen = opus_multistream_decode(conn->_opusDecoder, (unsigned char *)sampleData,
+                                             sampleLength, buffer, conn->_audioSamplesPerFrame, 0);
+    if (decodeLen < 0) {
+        MLCountAudio(&conn->_audioProgress.decodeErrors, 1);
         conn->_audioDecodeFailureCount++;
         conn->_audioConsecutiveDecodeFailures++;
-
         if ([conn attempt714DecoderTopologyFallbackAfterDecodeError:decodeLen]) {
-            decodeLen = opus_multistream_decode(conn->_opusDecoder, (unsigned char *)sampleData, sampleLength,
-                                                (short*)&conn->_audioCircularBuffer[conn->_audioBufferWriteIndex * conn->_audioBufferStride], conn->_audioSamplesPerFrame, 0);
+            decodeLen = opus_multistream_decode(conn->_opusDecoder, (unsigned char *)sampleData,
+                                                sampleLength, buffer, conn->_audioSamplesPerFrame, 0);
             if (decodeLen > 0) {
                 Log(LOG_I, @"Audio decode recovered after 7.1.4 topology fallback: backend=%d sampleLength=%d decodedFrames=%d channels=%d samplesPerFrame=%d",
-                    (int)conn->_audioRendererBackend,
-                    sampleLength,
-                    decodeLen,
-                    conn->_channelCount,
-                    conn->_audioSamplesPerFrame);
-                conn->_audioDecodeSampleCount++;
-                conn->_audioConsecutiveDecodeFailures = 0;
-
-                short *buffer = &conn->_audioCircularBuffer[conn->_audioBufferWriteIndex * conn->_audioBufferStride];
-                for (int i = 0; i < decodeLen * conn->_channelCount; i++) {
-                    buffer[i] = (short)(buffer[i] * conn->_audioVolumeMultiplier);
-                }
-
-                __sync_synchronize();
-                conn->_audioBufferWriteIndex = (conn->_audioBufferWriteIndex + 1) % conn->_audioBufferEntries;
-                return;
+                    (int)conn->_audioRendererBackend, sampleLength, decodeLen,
+                    conn->_channelCount, conn->_audioSamplesPerFrame);
+            } else {
+                MLCountAudio(&conn->_audioProgress.decodeErrors, 1);
+                conn->_audioDecodeFailureCount++;
+                conn->_audioConsecutiveDecodeFailures++;
             }
         }
-
-        if (conn->_audioDecodeFailureCount <= 5 || (conn->_audioDecodeFailureCount % 50) == 0) {
+        if (decodeLen <= 0 && (conn->_audioDecodeFailureCount <= 5 || (conn->_audioDecodeFailureCount % 50) == 0)) {
             Log(LOG_W, @"Audio decode failed: backend=%d sampleLength=%d error=%d channels=%d samplesPerFrame=%d failures=%llu",
-                (int)conn->_audioRendererBackend,
-                sampleLength,
-                decodeLen,
-                conn->_channelCount,
-                conn->_audioSamplesPerFrame,
-                (unsigned long long)conn->_audioDecodeFailureCount);
+                (int)conn->_audioRendererBackend, sampleLength, decodeLen, conn->_channelCount,
+                conn->_audioSamplesPerFrame, (unsigned long long)conn->_audioDecodeFailureCount);
         }
     }
+    if (decodeLen <= 0) return;
+    if (conn->_audioDecodeSampleCount == 0) {
+        Log(LOG_I, @"Audio decode primed: backend=%d sampleLength=%d decodedFrames=%d channels=%d samplesPerFrame=%d",
+            (int)conn->_audioRendererBackend, sampleLength, decodeLen, conn->_channelCount, conn->_audioSamplesPerFrame);
+    }
+    if (conn->_usingAudioFallbackDecoderConfig) {
+        conn->_audioFallbackDecodeSuccessCount++;
+        [conn attempt714PrimaryDecoderReprobeWithSampleData:sampleData sampleLength:sampleLength
+                                             decodedFrames:decodeLen buffer:buffer];
+    }
+    conn->_audioDecodeSampleCount++;
+    conn->_audioConsecutiveDecodeFailures = 0;
+
+    // Every topology publishes exactly one fixed-duration slot. Never replay
+    // the tail of a previous slot when Opus returns a short packet.
+    float volume = atomic_load_explicit(&conn->_audioVolumeMultiplier, memory_order_relaxed);
+    for (int i = 0; i < decodeLen * conn->_channelCount; i++) {
+        buffer[i] = (short)(buffer[i] * volume);
+    }
+    int padding = conn->_audioSamplesPerFrame - decodeLen;
+    if (padding > 0) {
+        memset(buffer + decodeLen * conn->_channelCount, 0, padding * conn->_channelCount * sizeof(short));
+        MLCountAudio(&conn->_audioProgress.paddingFrames, padding);
+    }
+    atomic_store_explicit(&conn->_audioBufferWriteIndex, next, memory_order_release);
+    MLCountAudio(&conn->_audioProgress.publishedFrames, decodeLen);
+}
+
+- (void)logAudioProgress {
+    Log(LOG_I, @"[audio] Cumulative backend=%d realPackets=%llu plcPackets=%llu fullDrops=%llu decodeErrors=%llu publishedFrames=%llu paddingFrames=%llu requestedFrames=%llu copiedFrames=%llu emptyReads=%llu partialReads=%llu",
+        (int)_audioRendererBackend,
+        (unsigned long long)atomic_load_explicit(&_audioProgress.realPackets, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&_audioProgress.plcPackets, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&_audioProgress.fullDrops, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&_audioProgress.decodeErrors, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&_audioProgress.publishedFrames, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&_audioProgress.paddingFrames, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&_audioProgress.requestedFrames, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&_audioProgress.copiedFrames, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&_audioProgress.emptyReads, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&_audioProgress.partialReads, memory_order_relaxed));
 }
 
 - (void)updateVolume {
@@ -1180,10 +1181,10 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
     memset(outputBuffer, 0, frameCount * _channelCount * sizeof(short));
 
     UInt32 copiedFrames = 0;
-    while (copiedFrames < frameCount &&
-           _audioBufferEntries > 0 &&
-           _audioBufferReadIndex != _audioBufferWriteIndex) {
-        short *entryBase = &_audioCircularBuffer[_audioBufferReadIndex * _audioBufferStride];
+    int read = atomic_load_explicit(&_audioBufferReadIndex, memory_order_relaxed);
+    while (copiedFrames < frameCount && _audioBufferEntries > 0 &&
+           read != atomic_load_explicit(&_audioBufferWriteIndex, memory_order_acquire)) {
+        short *entryBase = &_audioCircularBuffer[read * _audioBufferStride];
         UInt32 framesAvailable = (UInt32)_audioSamplesPerFrame - _audioBufferReadFrameOffset;
         UInt32 framesToCopy = MIN(framesAvailable, frameCount - copiedFrames);
 
@@ -1195,13 +1196,16 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
         _audioBufferReadFrameOffset += framesToCopy;
 
         if (_audioBufferReadFrameOffset >= (UInt32)_audioSamplesPerFrame) {
-            __sync_synchronize();
-            _audioBufferReadIndex = (_audioBufferReadIndex + 1) % _audioBufferEntries;
+            read = (read + 1) % _audioBufferEntries;
             _audioBufferReadFrameOffset = 0;
+            atomic_store_explicit(&_audioBufferReadIndex, read, memory_order_release);
         }
     }
 
+    MLCountAudio(&_audioProgress.requestedFrames, frameCount);
+    MLCountAudio(&_audioProgress.copiedFrames, copiedFrames);
     if (copiedFrames < frameCount) {
+        MLCountAudio(copiedFrames ? &_audioProgress.partialReads : &_audioProgress.emptyReads, 1);
         _audioUnderrunCount++;
         if ((_audioUnderrunCount % 25) == 1) {
             Log(LOG_W, @"Audio underrun on backend=%d requested=%u copied=%u entries=%d",
@@ -1214,7 +1218,7 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
         // read as a client buffer fault. Once 30s in, name the host side instead,
         // about every 10s (800 underruns at the 12.5ms render cadence).
         if (copiedFrames == 0 && !_audioEverReceivedTraffic) {
-            uint64_t elapsedNs = (uint64_t)dispatch_time(DISPATCH_TIME_NOW, 0) - _audioTrafficArmedTime;
+            uint64_t elapsedNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - _audioTrafficArmedTime;
             if (elapsedNs >= 30ull * NSEC_PER_SEC && (_audioUnderrunCount % 800) == 1) {
                 Log(LOG_W, @"No host audio traffic after %llds (backend=%d): check the host "
                     @"audio output device or mute; the underrun warnings are derived from "
@@ -1226,8 +1230,10 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
         // session measured a host whose audio thread sent a second of samples and never
         // sent another; from the render side that reads as a permanent client underrun
         // while the client is healthy. Name the host instead, on the same throttle.
-        else if (copiedFrames == 0 && _audioEverReceivedTraffic && _audioLastTrafficTime != 0) {
-            uint64_t sinceNs = (uint64_t)dispatch_time(DISPATCH_TIME_NOW, 0) - _audioLastTrafficTime;
+        else if (copiedFrames == 0 && _audioEverReceivedTraffic) {
+            uint64_t lastNs = _audioLastTrafficTime;
+            uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            uint64_t sinceNs = lastNs && nowNs >= lastNs ? nowNs - lastNs : 0;
             if (sinceNs >= 15ull * NSEC_PER_SEC && (_audioUnderrunCount % 800) == 1) {
                 Log(LOG_W, @"Host audio stream appears dead: no audio traffic for %llds "
                     @"(backend=%d, %llu underruns so far): check the host audio thread or "
@@ -1593,11 +1599,13 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
         float *coreAudioLeft = NULL;
         float *coreAudioRight = NULL;
 
+        // Both paths consume the same chunk. A failed or short conversion must
+        // leave the original PCM available for the software downmix.
+        [self copyPCMFrames:chunkFrames toInterleavedBuffer:_audioRenderScratchBuffer];
         if (_enhancedUsesCoreAudioDownmix &&
             _enhancedDownmixConverter != nil &&
             _enhancedDownmixInputBuffer != nil &&
             _enhancedDownmixOutputBuffer != nil) {
-            [self copyPCMFrames:chunkFrames toInterleavedBuffer:_audioRenderScratchBuffer];
 
             AudioBufferList *inputBufferList = _enhancedDownmixInputBuffer.mutableAudioBufferList;
             if (inputBufferList != NULL &&
@@ -1633,10 +1641,6 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
                     }
                 }
             }
-        }
-
-        if (!usedCoreAudioDownmix) {
-            [self copyPCMFrames:chunkFrames toInterleavedBuffer:_audioRenderScratchBuffer];
         }
 
         for (UInt32 frame = 0; frame < chunkFrames; frame++) {
@@ -1827,7 +1831,10 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
 - (BOOL)recreateAudioDecoderWithConfig:(const OPUS_MULTISTREAM_CONFIGURATION *)opusConfig
                                 reason:(NSString *)reason
 {
-    if (opusConfig == NULL) {
+    // A topology change may only replace the decoder, never the live PCM layout.
+    if (opusConfig == NULL || opusConfig->channelCount != _channelCount ||
+        opusConfig->samplesPerFrame != _audioSamplesPerFrame ||
+        opusConfig->sampleRate != _audioCurrentDecoderConfig.sampleRate) {
         return NO;
     }
 
@@ -1860,17 +1867,11 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
     _audioCurrentDecoderConfig = *opusConfig;
     _usingAudioFallbackDecoderConfig = _hasAudioFallbackDecoderConfig &&
         MLIs714CompatibilityOpusConfig(opusConfig);
-    _audioBufferWriteIndex = 0;
-    _audioBufferReadIndex = 0;
-    _audioBufferReadFrameOffset = 0;
-    _audioUnderrunCount = 0;
+    // Previously published PCM, the consumer offset and underrun history survive.
     _audioDecodeFailureCount = 0;
     _audioConsecutiveDecodeFailures = 0;
     _audioDecodeSampleCount = 0;
     _audioFallbackDecodeSuccessCount = 0;
-    if (_audioCircularBuffer != NULL) {
-        memset(_audioCircularBuffer, 0, _audioBufferEntries * _audioBufferStride * sizeof(short));
-    }
 
     Log(LOG_I, @"Recreated Opus decoder (%@): channels=%d streams=%d coupled=%d",
         reason ?: @"unknown",
@@ -1901,52 +1902,44 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
                                          reason:@"7.1.4 fallback"];
 }
 
-- (BOOL)attempt714PrimaryDecoderReprobeWithSampleData:(char *)sampleData
+- (void)attempt714PrimaryDecoderReprobeWithSampleData:(char *)sampleData
                                          sampleLength:(int)sampleLength
+                                        decodedFrames:(int)decodedFrames
+                                               buffer:(short *)buffer
 {
     if (_streamConfig.disableHighQualitySurround ||
         !_usingAudioFallbackDecoderConfig ||
         _audioPrimaryReprobeAttempted ||
         !MLIs714HighQualityOpusConfig(&_audioAdvertisedOpusConfig) ||
-        _audioFallbackDecodeSuccessCount < 120) {
-        return NO;
+        _audioFallbackDecodeSuccessCount < 120 || sampleLength <= 0) {
+        return;
     }
 
     _audioPrimaryReprobeAttempted = YES;
-    Log(LOG_I, @"Attempting 7.1.4 primary decoder reprobe after %llu successful fallback decodes",
-        (unsigned long long)_audioFallbackDecodeSuccessCount);
-
-    if (![self recreateAudioDecoderWithConfig:&_audioAdvertisedOpusConfig
-                                       reason:@"7.1.4 primary reprobe"]) {
-        return NO;
+    // Test a separate decoder on the decode thread. Even a failed Opus call
+    // may write output, so keep it away from the valid fallback slot.
+    OPUS_MULTISTREAM_CONFIGURATION config = {};
+    MLPrepareOpusDecoderConfig(&_audioAdvertisedOpusConfig, &config);
+    int err = OPUS_OK;
+    OpusMSDecoder *candidate = opus_multistream_decoder_create(config.sampleRate, config.channelCount,
+        config.streams, config.coupledStreams, config.mapping, &err);
+    short *scratch = candidate && err == OPUS_OK ? malloc(_audioBufferStride * sizeof(short)) : NULL;
+    int frames = scratch ? opus_multistream_decode(candidate, (unsigned char *)sampleData, sampleLength,
+                                                   scratch, _audioSamplesPerFrame, 0) : 0;
+    if (!scratch || frames <= 0 || frames != decodedFrames) {
+        if (candidate) opus_multistream_decoder_destroy(candidate);
+        free(scratch);
+        Log(LOG_W, @"7.1.4 primary decoder reprobe failed: error=%d frames=%d, keeping fallback", err, frames);
+        return;
     }
-
-    int decodeLen = opus_multistream_decode(_opusDecoder,
-                                            (unsigned char *)sampleData,
-                                            sampleLength,
-                                            (short *)&_audioCircularBuffer[_audioBufferWriteIndex * _audioBufferStride],
-                                            _audioSamplesPerFrame,
-                                            0);
-    if (decodeLen > 0) {
-        short *buffer = &_audioCircularBuffer[_audioBufferWriteIndex * _audioBufferStride];
-        for (int i = 0; i < decodeLen * _channelCount; i++) {
-            buffer[i] = (short)(buffer[i] * _audioVolumeMultiplier);
-        }
-
-        __sync_synchronize();
-        _audioBufferWriteIndex = (_audioBufferWriteIndex + 1) % _audioBufferEntries;
-        _audioDecodeSampleCount++;
-        Log(LOG_I, @"7.1.4 primary decoder restored after fallback: decodedFrames=%d sampleLength=%d",
-            decodeLen,
-            sampleLength);
-        return YES;
-    }
-
-    Log(LOG_W, @"7.1.4 primary decoder reprobe failed: error=%d; returning to fallback",
-        decodeLen);
-    [self recreateAudioDecoderWithConfig:&_audioFallbackDecoderConfig
-                                  reason:@"7.1.4 fallback reprobe rollback"];
-    return NO;
+    memcpy(buffer, scratch, frames * _channelCount * sizeof(short));
+    free(scratch);
+    opus_multistream_decoder_destroy(_opusDecoder);
+    _opusDecoder = candidate;
+    _audioCurrentDecoderConfig = _audioAdvertisedOpusConfig;
+    _usingAudioFallbackDecoderConfig = NO;
+    _audioFallbackDecodeSuccessCount = 0;
+    Log(LOG_I, @"7.1.4 primary decoder restored after fallback: decodedFrames=%d sampleLength=%d", frames, sampleLength);
 }
 
 - (BOOL)initializeEnhancedAudioRendererWithOpusConfig:(const OPUS_MULTISTREAM_CONFIGURATION *)opusConfig

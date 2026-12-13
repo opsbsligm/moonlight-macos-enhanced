@@ -20,6 +20,7 @@
 #include "Limelight.h"
 #include <math.h>
 #include <pthread.h>
+#import <os/lock.h>
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdocumentation"
 #include <libavcodec/avcodec.h>
@@ -238,13 +239,7 @@ typedef struct MLDecodeFrameContext MLDecodeFrameContext;
                                          minLuminance:(float *)minOut
                                          maxLuminance:(float *)maxOut
                                maxAverageLuminance:(float *)maxAverageOut;
-- (int)submitDecodeBuffer:(unsigned char *)data
-                   length:(int)length
-               bufferType:(int)bufferType
-                frameType:(int)frameType
-                      pts:(unsigned int)pts
-              frameNumber:(uint32_t)frameNumber
-            enqueueTimeMs:(uint64_t)enqueueTimeMs;
+- (int)submitDecodeUnit:(void *)unit streamGeneration:(uint64_t)streamGeneration;
 - (int)submitDecodeBuffer:(unsigned char *)data
                    length:(int)length
                bufferType:(int)bufferType
@@ -252,8 +247,8 @@ typedef struct MLDecodeFrameContext MLDecodeFrameContext;
                       pts:(unsigned int)pts
               frameNumber:(uint32_t)frameNumber
             enqueueTimeMs:(uint64_t)enqueueTimeMs
-              blockSource:(CMBlockBufferCustomBlockSource *)blockSource;
-
+         streamGeneration:(uint64_t)streamGeneration;
+- (BOOL)isCurrentDecode:(const MLDecodeFrameContext *)context;
 @end
 
 typedef struct {
@@ -266,8 +261,12 @@ typedef struct {
 } MLYCbCrConversionParameters;
 
 struct MLDecodeFrameContext {
+    uint64_t streamGeneration;
+    uint64_t decoderGeneration;
+    uint64_t presentationGeneration;
     uint64_t enqueueTimeMs;
     uint32_t frameNumber;
+    BOOL syncFrame;
 };
 
 enum {
@@ -1423,6 +1422,13 @@ static MTLViewport MLViewportForContent(MLContentRect content)
 }
 
 #import "MLFramePacer.h"
+// Counts events in a receive interval, including work for frames queued before it.
+typedef struct {
+    uint32_t vtOutputs, drawPosts, drawCalls, stagingWaits;
+    uint32_t srWaits, sourceBypasses, gpuBusy, drawableMisses;
+    uint32_t nativeBackpressure, sampleFailures, encodeFailures;
+} MLSubmitProgress;
+
 @implementation VideoDecoderRenderer {
     OSView *_view;
 
@@ -1458,15 +1464,29 @@ static MTLViewport MLViewportForContent(MLContentRect content)
     CMVideoFormatDescriptionRef formatDesc;
     CMVideoFormatDescriptionRef _nativeImageFormatDesc;
 
+    // Serializes installation and draining. Neither the display callback nor VT
+    // output takes this lock. Never wait for the main queue while holding it.
+    NSObject *_displayLinkLifecycle;
+    NSLock *_displayPullLock; // Held through completion of every polled unit.
     CVDisplayLinkRef _displayLink;
 
+    // Leaf lock. Never hold across decoder, GPU, logger or renderer callbacks.
+    os_unfair_lock _statsLock;
+    VideoStats _videoStats;
     VideoStats _activeWndVideoStats;
+    MLSubmitProgress _submitProgress;
     MLActualPresentationState _actualPresentationState;
     CFTimeInterval _lastActualPresentationLogTime;
     BOOL _actualPresentationZeroSteadyState;
     uint64_t _actualPresentationZeroSinceMs;
     uint64_t _actualPresentationLastDrawableID;
-    int _lastFrameNumber;
+    uint32_t _lastFrameNumber;
+    // A stream survives a decoder or layer replacement. Transitions write the
+    // generation with both locks held. Readers may hold either lock.
+    uint64_t _streamGeneration;
+    BOOL _acceptingFrames;
+    BOOL _compatibilityPending;
+    BOOL _decoderRefreshPending;
 
     NSString *_runtimeHostKey;
     MLRequestedVideoRendererMode _requestedRendererMode;
@@ -1478,13 +1498,16 @@ static MTLViewport MLViewportForContent(MLContentRect content)
     MLRequestedVideoFrameInterpolationMode _requestedFrameInterpolationMode;
     MLActiveVideoFrameInterpolationEngine _activeFrameInterpolationEngine;
     MLActiveVideoFrameInterpolationEngine _lastLoggedFrameInterpolationEngine;
+    // The session and both generations are snapshotted together under @synchronized(self).
     VTDecompressionSessionRef _decompressionSession;
+    uint64_t _decoderGeneration;
     CVImageBufferRef _currentFrame;
     CMTime _currentFramePresentationTimeStamp;
     uint64_t _currentFrameEnqueueTimeMs;
     uint32_t _currentFrameNumber;
     uint64_t _currentFrameSequence;
     uint64_t _lastPresentedFrameSequence;
+    uint64_t _waitingForEnhancedSourceSequence;
     id _frameProcessor;
     id _frameProcessorConfiguration;
     CVPixelBufferPoolRef _frameProcessorOutputPool;
@@ -1674,8 +1697,12 @@ static MTLViewport MLViewportForContent(MLContentRect content)
 
 @synthesize videoFormat;
 
-- (void)reinitializeDisplayLayer
+- (BOOL)reinitializeDisplayLayer
 {
+    // Keep the previous path intact if a replacement cannot be built.
+    if (!_view) return NO;
+    RendererLayerContainer *replacement = [[RendererLayerContainer alloc] init];
+    if (![replacement.layer isKindOfClass:[AVSampleBufferDisplayLayer class]]) return NO;
     if (displayLayer != nil) {
         [displayLayer flushAndRemoveImage];
     }
@@ -1686,12 +1713,13 @@ static MTLViewport MLViewportForContent(MLContentRect content)
     }
 
     if (_metalView) {
+        _metalView.delegate = nil;
         [_metalView removeFromSuperview];
         _metalView = nil;
     }
 
     [layerContainer removeFromSuperview];
-    layerContainer = [[RendererLayerContainer alloc] init];
+    layerContainer = replacement;
     layerContainer.frame = _view.bounds;
     layerContainer.autoresizingMask = UIViewAutoresizingFlexibleHeight | UIViewAutoresizingFlexibleWidth;
     [_view addSubview:layerContainer];
@@ -1701,13 +1729,10 @@ static MTLViewport MLViewportForContent(MLContentRect content)
     displayLayer.videoGravity = AVLayerVideoGravityResizeAspect;
     displayLayer.opaque = YES;
     [self prepareNativePresentationResources];
-
-    [self resetVideoParameterSetState];
-
-    if (formatDesc != NULL) {
-        CFRelease(formatDesc);
-        formatDesc = nil;
-    }
+    // A layer replacement retires pending images, but must not discard the
+    // compressed format being used for the first compatibility sample.
+    _decoderGeneration++;
+    return YES;
 }
 
 static CGDirectDisplayID getDisplayID(NSScreen* screen)
@@ -1730,7 +1755,10 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
     _vtEnhancementQueue = dispatch_queue_create("std.skyhua.moonlight.video.vt-enhancement", DISPATCH_QUEUE_SERIAL);
     _vtInterpolationQueue = dispatch_queue_create("std.skyhua.moonlight.video.vt-interpolation", DISPATCH_QUEUE_SERIAL);
 
-    _pacer = [[MLFramePacer alloc] initWithDelegate:(id<MLFramePacerDelegate>)self videoStats:&_activeWndVideoStats];
+    _displayLinkLifecycle = [NSObject new];
+    _displayPullLock = [NSLock new];
+    _statsLock = OS_UNFAIR_LOCK_INIT;
+    _pacer = [[MLFramePacer alloc] initWithDelegate:(id<MLFramePacerDelegate>)self];
     _bandwidthTracker = [[MLBandwidthTracker alloc] initWithWindowSeconds:10 bucketIntervalMs:250];
 
     return self;
@@ -1743,56 +1771,60 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
     }
 
     void (^warmBlock)(void) = ^{
-        uint64_t warmStartMs = LiGetMillis();
-        [self setupWithVideoFormat:self->videoFormat
-                         frameRate:streamConfig.frameRate
-                     upscalingMode:streamConfig.upscalingMode
-                      streamConfig:streamConfig];
-        Log(LOG_I, @"[video] Presentation prewarm finished in %llums requested=%@ active=%@ hdr=%d",
-            (unsigned long long)(LiGetMillis() - warmStartMs),
-            [self requestedRendererModeName:self->_requestedRendererMode],
-            [self activeRendererModeName:self->_activeRendererMode],
-            streamConfig.enableHdr ? 1 : 0);
+        @synchronized(self->_displayLinkLifecycle) {
+            // A late prewarm must not reconfigure a started or stopped stream.
+            if (self->_streamGeneration != 0) return;
+            uint64_t warmStartMs = LiGetMillis();
+            if (![self setupWithVideoFormat:0
+                             frameRate:streamConfig.frameRate
+                         upscalingMode:streamConfig.upscalingMode
+                          streamConfig:streamConfig]) return;
+            Log(LOG_I, @"[video] Presentation prewarm finished in %llums requested=%@ active=%@ hdr=%d",
+                (unsigned long long)(LiGetMillis() - warmStartMs),
+                [self requestedRendererModeName:self->_requestedRendererMode],
+                [self activeRendererModeName:self->_activeRendererMode],
+                streamConfig.enableHdr ? 1 : 0);
 
-        if (self->_activeRendererMode == MLActiveVideoRendererModeEnhanced &&
-            !self->_enableHdr &&
-            streamConfig.width > 0 &&
-            streamConfig.height > 0 &&
-            self->_metalView != nil &&
-            self->_metalView.drawableSize.width > 0.0 &&
-            self->_metalView.drawableSize.height > 0.0) {
-            // The same rectangle the first real frame will draw into, so a session
-            // warmed here is a session the first frame can use. Warming the drawable
-            // size and presenting into a smaller one spends the warmup on nothing.
-            const MLContentRect prewarmContent =
-                MLContentRectForSource((NSUInteger)streamConfig.width,
-                                       (NSUInteger)streamConfig.height,
-                                       (NSUInteger)llround(self->_metalView.drawableSize.width),
-                                       (NSUInteger)llround(self->_metalView.drawableSize.height));
-            float prewarmScaleFactor = 1.0f;
-            NSString *prewarmReason = nil;
-            MLActiveVideoEnhancementEngine prewarmEngine =
-                [self resolveEnhancementEngineForSourceWidth:streamConfig.width
-                                                sourceHeight:streamConfig.height
-                                                 targetWidth:prewarmContent.width
-                                                targetHeight:prewarmContent.height
-                                                 scaleFactor:&prewarmScaleFactor
-                                                      reason:&prewarmReason
-                                                      report:NULL];
-            if (prewarmEngine == MLActiveVideoEnhancementEngineVTLowLatencySuperResolution ||
-                prewarmEngine == MLActiveVideoEnhancementEngineVTQualitySuperResolution) {
-                [self requestEnhancementWarmupForEngine:prewarmEngine
-                                            sourceWidth:streamConfig.width
-                                           sourceHeight:streamConfig.height
-                                            scaleFactor:prewarmScaleFactor];
+            if (self->_activeRendererMode == MLActiveVideoRendererModeEnhanced &&
+                !self->_enableHdr &&
+                streamConfig.width > 0 &&
+                streamConfig.height > 0 &&
+                self->_metalView != nil &&
+                self->_metalView.drawableSize.width > 0.0 &&
+                self->_metalView.drawableSize.height > 0.0) {
+                // The same rectangle the first real frame will draw into, so a session
+                // warmed here is a session the first frame can use. Warming the drawable
+                // size and presenting into a smaller one spends the warmup on nothing.
+                const MLContentRect prewarmContent =
+                    MLContentRectForSource((NSUInteger)streamConfig.width,
+                                           (NSUInteger)streamConfig.height,
+                                           (NSUInteger)llround(self->_metalView.drawableSize.width),
+                                           (NSUInteger)llround(self->_metalView.drawableSize.height));
+                float prewarmScaleFactor = 1.0f;
+                NSString *prewarmReason = nil;
+                MLActiveVideoEnhancementEngine prewarmEngine =
+                    [self resolveEnhancementEngineForSourceWidth:streamConfig.width
+                                                    sourceHeight:streamConfig.height
+                                                     targetWidth:prewarmContent.width
+                                                    targetHeight:prewarmContent.height
+                                                     scaleFactor:&prewarmScaleFactor
+                                                          reason:&prewarmReason
+                                                          report:NULL];
+                if (prewarmEngine == MLActiveVideoEnhancementEngineVTLowLatencySuperResolution ||
+                    prewarmEngine == MLActiveVideoEnhancementEngineVTQualitySuperResolution) {
+                    [self requestEnhancementWarmupForEngine:prewarmEngine
+                                                sourceWidth:streamConfig.width
+                                               sourceHeight:streamConfig.height
+                                                scaleFactor:prewarmScaleFactor];
+                }
             }
-        }
 
-        if (self->_requestedFrameInterpolationMode == MLRequestedVideoFrameInterpolationModeVTLowLatency &&
-            self->_activeRendererMode == MLActiveVideoRendererModeEnhanced &&
-            !self->_enableHdr) {
-            [self requestFrameInterpolationWarmupForStreamWidth:streamConfig.width
-                                                   streamHeight:streamConfig.height];
+            if (self->_requestedFrameInterpolationMode == MLRequestedVideoFrameInterpolationModeVTLowLatency &&
+                self->_activeRendererMode == MLActiveVideoRendererModeEnhanced &&
+                !self->_enableHdr) {
+                [self requestFrameInterpolationWarmupForStreamWidth:streamConfig.width
+                                                       streamHeight:streamConfig.height];
+            }
         }
     };
 
@@ -1851,34 +1883,64 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
     }
 }
 
-- (void)teardownDecompressionSession
+// Detach under the renderer monitor. VT invalidation may wait for an output
+// handler that is itself entering this monitor, so always invalidate outside.
+- (VTDecompressionSessionRef)detachDecoder CF_RETURNS_RETAINED
 {
-    // Only tear down the VTDecompressionSession itself here. Do NOT release
-    // formatDesc — createDecompressionSession calls us at the top to drop any
-    // previously-built VT session before building a fresh one, but it still
-    // needs formatDesc as the input descriptor for the new session. Releasing
-    // formatDesc here would NULL it out and force VTDecompressionSessionCreate
-    // to fail with kVTParameterErr, silently routing Enhanced/Native renderers
-    // through fallbackToCompatibilityRenderer (which kills Metal super-resolution
-    // and VT low-latency frame interpolation). formatDesc is released in
-    // teardownFormatDescription, which is only called from stop / dealloc.
-    if (_decompressionSession) {
-        VTDecompressionSessionInvalidate(_decompressionSession);
-        CFRelease(_decompressionSession);
-        _decompressionSession = NULL;
+    _decoderGeneration++;
+    VTDecompressionSessionRef session = _decompressionSession;
+    _decompressionSession = NULL;
+    return session;
+}
+
+static void MLRetireDecoder(VTDecompressionSessionRef session CF_CONSUMED)
+{
+    if (!session) return;
+    VTDecompressionSessionInvalidate(session);
+    CFRelease(session);
+}
+
+// Detach before waiting. A pull already admitted can finish on the original
+// depacketizer, while a later callback will reject the detached link. Do not
+// rely on CVDisplayLinkStop to synchronously drain a running callback.
+- (void)drainDisplayLink
+{
+    CVDisplayLinkRef link;
+    @synchronized(self) {
+        link = _displayLink;
+        _displayLink = NULL;
+    }
+    if (link) {
+        CVDisplayLinkStop(link);
+        [_displayPullLock lock];
+        [_displayPullLock unlock];
+        CVDisplayLinkRelease(link);
     }
 }
 
-- (void)teardownFormatDescription
+- (uint64_t)retireVideoStream
 {
-    // formatDesc (CMVideoFormatDescriptionRef) is CoreFoundation and not
-    // ARC-managed. Release it on stop / dealloc to prevent leaks. Decoupled
-    // from teardownDecompressionSession so that createDecompressionSession
-    // can drop a stale VT session without clobbering the freshly-built
-    // formatDesc handed to it by submitDecodeBuffer (H264/HEVC/AV1 paths).
-    if (self->formatDesc != NULL) {
-        CFRelease(self->formatDesc);
-        self->formatDesc = NULL;
+    @synchronized(_displayLinkLifecycle) {
+        VTDecompressionSessionRef session;
+        CMVideoFormatDescriptionRef description;
+        uint64_t generation;
+        @synchronized(self) {
+            _acceptingFrames = NO;
+            _compatibilityPending = NO;
+            _decoderRefreshPending = NO;
+            os_unfair_lock_lock(&_statsLock);
+            generation = ++_streamGeneration;
+            os_unfair_lock_unlock(&_statsLock);
+            session = [self detachDecoder];
+            description = formatDesc;
+            formatDesc = NULL;
+            [self resetVideoParameterSetState];
+            [self clearCurrentFrame];
+        }
+        [self drainDisplayLink];
+        MLRetireDecoder(session);
+        if (description) CFRelease(description);
+        return generation;
     }
 }
 
@@ -1886,6 +1948,8 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
 {
     @synchronized(self) {
         MLActualPresentationReset(&_actualPresentationState);
+        _metalDrawScheduled = NO;
+        _metalDrawRequestGeneration++;
         _actualPresentationZeroSteadyState = NO;
         _actualPresentationZeroSinceMs = 0;
         _actualPresentationLastDrawableID = 0;
@@ -1899,6 +1963,7 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
         _currentFrameNumber = 0;
         _currentFrameSequence = 0;
         _lastPresentedFrameSequence = 0;
+        _waitingForEnhancedSourceSequence = 0;
         _deferredCurrentSourceSequence = 0;
         _interpolationStagingSequence = 0;
         _pendingInterpolatedPresented = NO;
@@ -1981,6 +2046,19 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
     }
 }
 
+- (VideoStats)videoStats
+{
+    uint16_t samples[kMLRenderIntervalSampleCapacity];
+    os_unfair_lock_lock(&_statsLock);
+    VideoStats stats = _videoStats;
+    NSUInteger count = _renderIntervalSampleCount;
+    memcpy(samples, _renderIntervalSamples, count * sizeof(*samples));
+    os_unfair_lock_unlock(&_statsLock);
+    stats.renderedFpsOnePercentLow = MLComputeRenderedOnePercentLowFps(samples, count);
+    return stats;
+}
+
+// Caller owns _statsLock. Keep interval sorting off the frame submission path.
 - (void)recordRenderedFrameSampleAtTimeMs:(uint64_t)renderSampleNowMs
                             enqueueTimeMs:(uint64_t)enqueueTimeMs
 {
@@ -2004,8 +2082,6 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
 
     VideoStats snapshotStats = _activeWndVideoStats;
     snapshotStats.jitterMs = _jitterMsEstimate;
-    snapshotStats.renderedFpsOnePercentLow = MLComputeRenderedOnePercentLowFps(_renderIntervalSamples,
-                                                                               _renderIntervalSampleCount);
     snapshotStats.lastUpdatedTimestamp = renderSampleNowMs;
     _videoStats = snapshotStats;
 }
@@ -2674,27 +2750,20 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
         reason ?: @"");
 }
 
-- (void)requestEnhancedDraw
+- (void)requestEnhancedDrawForGeneration:(uint64_t)generation
 {
-    if (_activeRendererMode != MLActiveVideoRendererModeEnhanced || _metalView == nil) {
-        return;
-    }
-
-    if (!_metalView.isPaused) {
-        return;
-    }
-
     uint64_t requestGeneration = 0;
-    // __block: the draw block re-evaluates current on the thread that finally
-    // runs it (main runloop), not on the requestor.
-    __block BOOL current = NO;
 
     @synchronized(self) {
-        if (_metalDrawScheduled) {
+        if (!_acceptingFrames || _activeRendererMode != MLActiveVideoRendererModeEnhanced || !_metalView) return;
+        if (generation != _actualPresentationState.generation || _metalDrawScheduled) {
             return;
         }
         _metalDrawScheduled = YES;
         _metalDrawScheduledMs = LiGetMillis();
+        os_unfair_lock_lock(&_statsLock);
+        _submitProgress.drawPosts++;
+        os_unfair_lock_unlock(&_statsLock);
         // A new request retires every block already queued for an older one:
         // an expired block that still draws would race the replacement, and a
         // stop in between must not leave a queued draw for the next stream.
@@ -2703,20 +2772,18 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
     }
 
     void (^drawBlock)(void) = ^{
+        MTKView *view;
         @synchronized(self) {
-            current = requestGeneration == self->_metalDrawRequestGeneration;
-            if (current) {
-                self->_metalDrawScheduled = NO;
-            }
+            if (requestGeneration != self->_metalDrawRequestGeneration) return;
+            self->_metalDrawScheduled = NO;
+            if (!self->_acceptingFrames || generation != self->_actualPresentationState.generation ||
+                self->_activeRendererMode != MLActiveVideoRendererModeEnhanced) return;
+            view = self->_metalView;
         }
-
-        if (!current) {
-            return;
-        }
-
-        if (self->_activeRendererMode == MLActiveVideoRendererModeEnhanced && self->_metalView != nil) {
-            [self->_metalView draw];
-        }
+        // MTKView state is main-thread only. Its delegate checks admission
+        // again before touching the renderer or submitting any GPU work.
+        if (!view.isPaused) return;
+        [view draw];
     };
 
     if ([NSThread isMainThread]) {
@@ -2754,7 +2821,7 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
             return;
         }
         _metalDrawWatchdogLoggedGeneration = requestGeneration;
-        Log(LOG_W, @"[video] Main-thread draw watchdog: posted draw pending %llums, drawing from display link",
+        Log(LOG_W, @"[video] Main-thread draw watchdog: posted draw pending %llums, awaiting main thread",
             (unsigned long long)(LiGetMillis() - _metalDrawScheduledMs));
     }
 }
@@ -2936,49 +3003,28 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
     }
 }
 
+// Called on main under the renderer monitor, after the old link has drained.
 - (BOOL)activatePresentationPathForMode:(MLActiveVideoRendererMode)mode
 {
-    __block BOOL success = YES;
-    void (^activateBlock)(void) = ^{
-        switch (mode) {
-            case MLActiveVideoRendererModeEnhanced:
-                success = [self setupMetalRenderer];
-                break;
-            case MLActiveVideoRendererModeNative:
-            case MLActiveVideoRendererModeCompatibility:
-                if (self->_metalView) {
-                    [self->_metalView removeFromSuperview];
-                    self->_metalView.delegate = nil;
-                    self->_metalView = nil;
-                }
-                [self reinitializeDisplayLayer];
-                success = (self->displayLayer != nil);
-                break;
-            default:
-                success = NO;
-                break;
-        }
-    };
-
-    if ([NSThread isMainThread]) {
-        activateBlock();
-    } else {
-        // TODO: dispatch_sync on the main queue can deadlock if the main thread
-        // is blocked. Must stay synchronous because `success` is returned below.
-        dispatch_sync(dispatch_get_main_queue(), activateBlock);
+    switch (mode) {
+        case MLActiveVideoRendererModeEnhanced:
+            return [self setupMetalRenderer];
+        case MLActiveVideoRendererModeNative:
+        case MLActiveVideoRendererModeCompatibility:
+            return [self reinitializeDisplayLayer];
+        default:
+            return NO;
     }
-
-    return success;
 }
 
-- (void)resolveActiveRendererModeForStreamConfig:(StreamConfiguration *)streamConfig
+- (BOOL)resolveActiveRendererModeForStreamConfig:(StreamConfiguration *)streamConfig
 {
     _runtimeHostKey = streamConfig.hostUUID.length > 0 ? streamConfig.hostUUID : @"__global__";
     _requestedRendererMode = (MLRequestedVideoRendererMode)MAX(0, MIN(streamConfig.videoRendererMode, MLRequestedVideoRendererModeCompatibility));
 
     const BOOL metalAvailable = (MLSharedMetalDevice() != nil);
     const BOOL enhancedSupported = metalAvailable && (!_enableHdr || MLEnhancedHDRPresentationIsSupported());
-    MLActiveVideoRendererMode resolvedMode = MLActiveVideoRendererModeCompatibility;
+    MLActiveVideoRendererMode resolvedMode = MLActiveVideoRendererModeUnknown;
     NSString *resolutionReason = @"compatibility requested";
     MLActiveVideoRendererMode candidateModes[3] = {
         MLActiveVideoRendererModeCompatibility,
@@ -3016,6 +3062,10 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
             break;
         }
     }
+    if (resolvedMode == MLActiveVideoRendererModeUnknown) {
+        Log(LOG_E, @"[video] No presentation path could be activated");
+        return NO;
+    }
 
     switch (_requestedRendererMode) {
         case MLRequestedVideoRendererModeAuto:
@@ -3052,43 +3102,88 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
         resolutionReason);
     [self publishVideoRuntimeStatusSummary:MLVideoRuntimeSummaryKey(_activeRendererMode)
                                     detail:[self runtimeDetailKeyForActiveMode:_activeRendererMode requestedMode:_requestedRendererMode]];
+    return YES;
 }
 
-- (void)fallbackToCompatibilityRendererWithReason:(NSString *)reason
+// The display link must not wait for the main queue. A main-thread stop can
+// itself be waiting for this callback. Keep just the first compressed sample
+// and leave subsequent units on the bounded depacketizer queue until activation.
+- (BOOL)scheduleCompatibilityForSample:(CMSampleBufferRef)sample context:(MLDecodeFrameContext)context
 {
-    if (_activeRendererMode == MLActiveVideoRendererModeCompatibility) {
-        return;
+    VTDecompressionSessionRef retired;
+    @synchronized(self) {
+        if (![self isCurrentDecode:&context] || ![self usesDecompressionSession] || _compatibilityPending) return NO;
+        _compatibilityPending = YES;
+        retired = [self detachDecoder];
+        context.decoderGeneration = _decoderGeneration;
     }
-
-    if (![self activatePresentationPathForMode:MLActiveVideoRendererModeCompatibility]) {
-        return;
-    }
-
-    [self teardownDecompressionSession];
-    [self clearCurrentFrame];
-    [self teardownEnhancementProcessor];
-    [self teardownFrameInterpolationProcessor];
-    _activeRendererMode = MLActiveVideoRendererModeCompatibility;
-    _nativeDisplayBackpressureWindowStartMs = 0;
-    _nativeDisplayBackpressureBurstCount = 0;
-    _nativeFallbackScheduled = NO;
-    Log(LOG_W, @"[video] Falling back to Compatibility renderer%@", reason.length > 0 ? [NSString stringWithFormat:@": %@", reason] : @"");
-    [self publishVideoRuntimeStatusSummary:MLVideoRuntimeSummaryKey(_activeRendererMode)
-                                    detail:[self runtimeDetailKeyForActiveMode:_activeRendererMode requestedMode:_requestedRendererMode]];
+    MLRetireDecoder(retired);
+    // A fresh layer has no reference pictures. Reject a delta unit so its
+    // normal LiCompleteVideoFrameCtx path asks the original stream for an IDR.
+    id sampleOwner = context.syncFrame ? CFBridgingRelease(CFRetain(sample)) : nil;
+    __weak typeof(self) weakRenderer = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __strong typeof(weakRenderer) renderer = weakRenderer;
+        [renderer finishCompatibilityForSample:(__bridge CMSampleBufferRef)sampleOwner context:context];
+    });
+    return context.syncFrame;
 }
 
-- (void)fallbackToCompatibilityRenderer
+- (void)finishCompatibilityForSample:(CMSampleBufferRef)sample context:(MLDecodeFrameContext)context
 {
-    [self fallbackToCompatibilityRendererWithReason:nil];
+    @synchronized(self) {
+        if (![self isCurrentDecode:&context] || !_compatibilityPending) return;
+        _compatibilityPending = NO;
+        BOOL ready = [self reinitializeDisplayLayer];
+        if (ready) {
+            [self clearCurrentFrame];
+            [self teardownEnhancementProcessor];
+            [self teardownFrameInterpolationProcessor];
+            _activeRendererMode = MLActiveVideoRendererModeCompatibility;
+            _nativeDisplayBackpressureWindowStartMs = 0;
+            _nativeDisplayBackpressureBurstCount = 0;
+            _nativeFallbackScheduled = NO;
+            Log(LOG_W, @"[video] Falling back to Compatibility renderer");
+            [self publishVideoRuntimeStatusSummary:MLVideoRuntimeSummaryKey(_activeRendererMode)
+                                            detail:[self runtimeDetailKeyForActiveMode:_activeRendererMode requestedMode:_requestedRendererMode]];
+        }
+        if (!ready || (context.syncFrame && ![self enqueueDisplaySample:sample enqueueTimeMs:context.enqueueTimeMs])) {
+            if (formatDesc) CFRelease(formatDesc);
+            formatDesc = NULL;
+            [self resetVideoParameterSetState];
+            // The accepted IDR has already left the pull callback. Defer the
+            // refresh to that same link, never capture a raw connection here.
+            _decoderRefreshPending = context.syncFrame;
+            os_unfair_lock_lock(&_statsLock);
+            _submitProgress.sampleFailures++;
+            os_unfair_lock_unlock(&_statsLock);
+        }
 }
 
-- (void)setupWithVideoFormat:(int)videoFormat
-                   frameRate:(int)frameRate
+- (BOOL)setupWithVideoFormat:(int)codec
+                   frameRate:(int)rate
                upscalingMode:(int)upscalingMode
                 streamConfig:(StreamConfiguration *)streamConfig
 {
-    self->videoFormat = videoFormat;
-    self.frameRate = frameRate;
+    uint64_t generation = [self retireVideoStream];
+    __block BOOL ready = NO;
+    void (^configure)(void) = ^{
+        @synchronized(self) {
+            if (generation != self->_streamGeneration) return;
+            self->videoFormat = codec;
+            self.frameRate = rate;
+            [self applyStreamConfiguration:streamConfig upscalingMode:upscalingMode];
+            ready = [self resolveActiveRendererModeForStreamConfig:streamConfig];
+            self->_acceptingFrames = ready;
+        }
+    };
+    if ([NSThread isMainThread]) configure();
+    else dispatch_sync(dispatch_get_main_queue(), configure);
+    return ready;
+}
+
+- (void)applyStreamConfiguration:(StreamConfiguration *)streamConfig upscalingMode:(int)upscalingMode
+{
     _framePacingMode = streamConfig ? streamConfig.framePacingMode : 1;
     _smoothnessLatencyMode = streamConfig ? streamConfig.smoothnessLatencyMode : 1;
     _timingBufferLevel = streamConfig ? streamConfig.timingBufferLevel : 1;
@@ -3119,7 +3214,6 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
                                                                      _hdrHlgViewingEnvironment,
                                                                      _hdrOpticalOutputScale);
     _lastLoggedPendingTarget = NSIntegerMin;
-    _metalDrawScheduled = NO;
     _lastLoggedDrawableWidth = 0;
     _lastLoggedDrawableHeight = 0;
     _requestedEnhancementMode = (MLRequestedVideoEnhancementMode)MAX(0, MIN(upscalingMode, MLRequestedVideoEnhancementModeAuto));
@@ -3137,6 +3231,9 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
     _lastDisplayRefreshRate = 0.0;
     _measuredSourceFpsEma = 0.0;
     _lastLoggedMeasuredSourceFps = 0.0;
+    _measuredInterpolatedFpsEma = 0.0;
+    _lastLoggedMeasuredInterpolatedFps = 0.0;
+    _activeCadenceRefreshesPerFrame = 1;
     _lastLoggedPresentationHoldMs = -1;
     _lastSoftHoldLogLogged = NO;
     _interpolationGateOffSinceMs = 0;
@@ -3148,8 +3245,9 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
     _frameInterpolationNoSlotHeight = 0;
     [self teardownFrameInterpolationProcessor];
 
-    // MetalFX is macOS 13+. If user selected it on a newer OS but runs on an older
     self->_upscalingMode = upscalingMode;
+    os_unfair_lock_lock(&_statsLock);
+    _submitProgress = (MLSubmitProgress){0};
     memset(&_activeWndVideoStats, 0, sizeof(_activeWndVideoStats));
     _lastFrameNumber = 0;
     _videoStats = (VideoStats){0};
@@ -3165,6 +3263,7 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
     _lastIdleLogMs = 0;
     _remainingDequeuedFrameLogCount = 8;
     memset(_renderIntervalSamples, 0, sizeof(_renderIntervalSamples));
+    os_unfair_lock_unlock(&_statsLock);
     _requestedRendererMode = MLRequestedVideoRendererModeAuto;
     _activeRendererMode = MLActiveVideoRendererModeUnknown;
     _lastLoggedDecodedPixelFormat = 0;
@@ -3184,10 +3283,7 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
     _lastInflightBackpressureLogMs = 0;
     _inflightBackpressureCount = 0;
 
-    [self clearCurrentFrame];
     [self teardownEnhancementProcessor];
-
-    [self resolveActiveRendererModeForStreamConfig:streamConfig];
 }
 
 - (int)desiredPendingFramesForDisplayRefreshRate:(double)displayRefreshRate
@@ -3374,6 +3470,7 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
 
     if (_metalView == nil) {
         _metalView = [[MTKView alloc] initWithFrame:_view.bounds device:_device];
+        if (!_metalView || !_view) return NO;
         [_view addSubview:_metalView];
     } else if (_metalView.superview != _view) {
         [_view addSubview:_metalView];
@@ -3474,6 +3571,10 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
         }
     }
 
+    if (!_computePipelineState || !_blitRenderPipelineState || _blitRenderPipelinePixelFormat != desiredPixelFormat) {
+        Log(LOG_E, @"[video] Metal pipeline unavailable for selected output format");
+        return NO;
+    }
     Log(LOG_I, @"Metal renderer initialized with upscaling mode: %d hdr=%d transfer=%@ outputFormat=%lu",
         _upscalingMode,
         _enableHdr ? 1 : 0,
@@ -3523,6 +3624,7 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
     passDescriptor.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
 
     id<MTLRenderCommandEncoder> renderEncoder = [commandBuffer renderCommandEncoderWithDescriptor:passDescriptor];
+    if (!renderEncoder) return;
     [renderEncoder endEncoding];
     [commandBuffer presentDrawable:drawable];
     [commandBuffer commit];
@@ -3602,18 +3704,23 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
     }
 }
 
-void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFrameRefCon, OSStatus status, VTDecodeInfoFlags infoFlags, CVImageBufferRef imageBuffer, CMTime presentationTimeStamp, CMTime presentationDuration) {
-    VideoDecoderRenderer *self = (__bridge VideoDecoderRenderer *)decompressionOutputRefCon;
-    MLDecodeFrameContext *frameContext = (MLDecodeFrameContext *)sourceFrameRefCon;
-    if (status == noErr && imageBuffer) {
-        [self handleDecompressionOutput:imageBuffer
-                   presentationTimeStamp:presentationTimeStamp
-                                duration:presentationDuration
-                            frameContext:frameContext];
-    }
-    if (frameContext != NULL) {
-        free(frameContext);
-    }
+// Called under the presentation lock. Enqueue is a submission, not a display timestamp.
+- (BOOL)enqueueDisplaySample:(CMSampleBufferRef)sampleBuffer enqueueTimeMs:(uint64_t)enqueueTimeMs
+{
+    if (!displayLayer || !sampleBuffer || displayLayer.status == AVQueuedSampleBufferRenderingStatusFailed) return NO;
+    [displayLayer enqueueSampleBuffer:sampleBuffer];
+    uint64_t nowMs = LiGetMillis();
+    os_unfair_lock_lock(&_statsLock);
+    [self recordRenderedFrameSampleAtTimeMs:nowMs enqueueTimeMs:enqueueTimeMs];
+    os_unfair_lock_unlock(&_statsLock);
+    return YES;
+}
+
+- (BOOL)isCurrentDecode:(const MLDecodeFrameContext *)context
+{
+    return _acceptingFrames && context->streamGeneration == _streamGeneration &&
+           context->decoderGeneration == _decoderGeneration &&
+           context->presentationGeneration == _actualPresentationState.generation;
 }
 
 - (void)enqueueDecodedImageBuffer:(CVImageBufferRef)imageBuffer
@@ -3631,9 +3738,9 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
     // Submit to frame pacer for pacing/vsync tracking
     [self->_pacer submitPixelBuffer:imageBuffer
                       enqueueTimeUs:(LiGetMillis() * 1000)
-                      receiveTimeMs:frameContext ? frameContext->enqueueTimeMs : 0
+                      receiveTimeMs:frameContext->enqueueTimeMs
                  presentationTimeMs:0
-                       frameNumber:frameContext ? frameContext->frameNumber : 0
+                       frameNumber:frameContext->frameNumber
                      isInterpolated:NO];
 
     if (_activeRendererMode == MLActiveVideoRendererModeNative &&
@@ -3643,6 +3750,9 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
     }
 
     if (_activeRendererMode == MLActiveVideoRendererModeNative && !displayLayer.readyForMoreMediaData) {
+        os_unfair_lock_lock(&_statsLock);
+        _submitProgress.nativeBackpressure++;
+        os_unfair_lock_unlock(&_statsLock);
         _nativeDisplayBackpressureCount += 1;
         uint64_t nowMs = LiGetMillis();
         if (_nativeDisplayBackpressureWindowStartMs == 0 || nowMs - _nativeDisplayBackpressureWindowStartMs > 1000) {
@@ -3684,6 +3794,9 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
                                                                              imageBuffer,
                                                                              &_nativeImageFormatDesc);
         if (formatStatus != noErr || _nativeImageFormatDesc == NULL) {
+            os_unfair_lock_lock(&_statsLock);
+            _submitProgress.sampleFailures++;
+            os_unfair_lock_unlock(&_statsLock);
             Log(LOG_E, @"CMVideoFormatDescriptionCreateForImageBuffer failed: %d", (int)formatStatus);
             return;
         }
@@ -3703,6 +3816,9 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
         &timing,
         &sampleBuffer);
     if (status != noErr || sampleBuffer == NULL) {
+        os_unfair_lock_lock(&_statsLock);
+        _submitProgress.sampleFailures++;
+        os_unfair_lock_unlock(&_statsLock);
         Log(LOG_E, @"CMSampleBufferCreateReadyWithImageBuffer failed: %d", (int)status);
         return;
     }
@@ -3715,8 +3831,7 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
         }
     }
 
-    [displayLayer enqueueSampleBuffer:sampleBuffer];
-
+    [self enqueueDisplaySample:sampleBuffer enqueueTimeMs:frameContext->enqueueTimeMs];
     CFRelease(sampleBuffer);
 }
 
@@ -3725,30 +3840,39 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
                           duration:(CMTime)duration
                       frameContext:(const MLDecodeFrameContext *)frameContext
 {
-    OSType pixelFormat = CVPixelBufferGetPixelFormatType(imageBuffer);
-    size_t planeCount = CVPixelBufferGetPlaneCount(imageBuffer);
-    if (_lastLoggedDecodedPixelFormat != pixelFormat || _lastLoggedDecodedPlaneCount != planeCount) {
-        _lastLoggedDecodedPixelFormat = pixelFormat;
-        _lastLoggedDecodedPlaneCount = planeCount;
-        Log(LOG_I, @"[video] Decoded image buffer format=0x%X planes=%zu renderer=%@ hdr=%d",
-            (unsigned int)pixelFormat,
-            planeCount,
-            [self activeRendererModeName:_activeRendererMode],
-            _enableHdr ? 1 : 0);
-    }
+    @synchronized(self) {
+        if (![self isCurrentDecode:frameContext]) return;
+        os_unfair_lock_lock(&_statsLock);
+        _submitProgress.vtOutputs++;
+        os_unfair_lock_unlock(&_statsLock);
+        OSType pixelFormat = CVPixelBufferGetPixelFormatType(imageBuffer);
+        size_t planeCount = CVPixelBufferGetPlaneCount(imageBuffer);
+        if (_lastLoggedDecodedPixelFormat != pixelFormat || _lastLoggedDecodedPlaneCount != planeCount) {
+            _lastLoggedDecodedPixelFormat = pixelFormat;
+            _lastLoggedDecodedPlaneCount = planeCount;
+            Log(LOG_I, @"[video] Decoded image buffer format=0x%X planes=%zu renderer=%@ hdr=%d",
+                (unsigned int)pixelFormat,
+                planeCount,
+                [self activeRendererModeName:_activeRendererMode],
+                _enableHdr ? 1 : 0);
+        }
 
-    if (_activeRendererMode == MLActiveVideoRendererModeNative) {
-        [self enqueueDecodedImageBuffer:imageBuffer
-                   presentationTimeStamp:presentationTimeStamp
-                                duration:duration
-                            frameContext:frameContext];
-        return;
+        if (_activeRendererMode == MLActiveVideoRendererModeNative) {
+            [self enqueueDecodedImageBuffer:imageBuffer
+                       presentationTimeStamp:presentationTimeStamp
+                                    duration:duration
+                                frameContext:frameContext];
+            return;
+        }
     }
 
     CVImageBufferRef previousInterpolationSourceFrame = NULL;
     uint64_t sourceSequence = 0;
     BOOL measureInterpolationOnly = NO;
     @synchronized(self) {
+        // A teardown can race the format checks above. Validate again under
+        // the same lock that replaces the retained source and clears the cache.
+        if (![self isCurrentDecode:frameContext] || _activeRendererMode != MLActiveVideoRendererModeEnhanced) return;
         const BOOL cacheMatchesSource = _currentFrame != NULL &&
             _previousInterpolationSourceFrame == _currentFrame &&
             CMTimeCompare(_previousInterpolationSourcePresentationTimeStamp, _currentFramePresentationTimeStamp) == 0;
@@ -3826,8 +3950,8 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
         _interpolationStagingSequence = 0;
         _currentFrame = CVBufferRetain(imageBuffer);
         _currentFramePresentationTimeStamp = presentationTimeStamp;
-        _currentFrameEnqueueTimeMs = frameContext != NULL ? frameContext->enqueueTimeMs : 0;
-        _currentFrameNumber = frameContext != NULL ? frameContext->frameNumber : 0;
+        _currentFrameEnqueueTimeMs = frameContext->enqueueTimeMs;
+        _currentFrameNumber = frameContext->frameNumber;
         _currentFrameSequence += 1;
         sourceSequence = _currentFrameSequence;
         if (_requestedFrameInterpolationMode != MLRequestedVideoFrameInterpolationModeOff &&
@@ -3839,14 +3963,8 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
             uint64_t previousInterpolationStagingBudgetMs = _interpolationStagingBudgetMs;
             const uint64_t nextInterpolationStagingBudgetMs = MLEnhancementAdaptiveBudgetMs(
                 _interpolationCallEmaMs, _lastDisplayRefreshRate, self.frameRate);
-            // The ema's integer 18/19 ms wobble maps to a 23/24 ms budget, and one log line
-            // per single-step wobble is the 563-lines-per-7-minutes tail of the same
-            // oscillation the gate now holds: a one-step nudge stays put, a real move logs.
-            if (nextInterpolationStagingBudgetMs - _interpolationStagingBudgetMs > 2) {
-                _interpolationStagingBudgetMs = nextInterpolationStagingBudgetMs;
-            } else if (_interpolationStagingBudgetMs - nextInterpolationStagingBudgetMs > 2) {
-                _interpolationStagingBudgetMs = nextInterpolationStagingBudgetMs;
-            }
+            _interpolationStagingBudgetMs = MLEnhancementStableBudgetMs(
+                previousInterpolationStagingBudgetMs, nextInterpolationStagingBudgetMs);
             // One line per budget change (not per frame) so a session log can
             // replay the engine's cost distribution and the window it was
             // charged against, instead of only the calls that tripped it.
@@ -3857,55 +3975,50 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
                     (double)_interpolationCallEmaMs, _lastDisplayRefreshRate, self.frameRate);
             }
         }
-    }
 
-    if (_requestedFrameInterpolationMode != MLRequestedVideoFrameInterpolationModeOff &&
-        previousInterpolationSourceFrame != NULL) {
-        BOOL queuedInterpolation = [self stageInterpolatedFrameFromPreviousSource:previousInterpolationSourceFrame
-                                              toSource:imageBuffer
-                                         frameSequence:sourceSequence
-                                         enqueueTimeMs:(frameContext != NULL ? frameContext->enqueueTimeMs : 0)
-                                          frameNumber:(frameContext != NULL ? frameContext->frameNumber : 0)
-                                    displayRefreshRate:_lastDisplayRefreshRate
-                                            measureOnly:measureInterpolationOnly];
-        @synchronized(self) {
+        if (_requestedFrameInterpolationMode != MLRequestedVideoFrameInterpolationModeOff &&
+            previousInterpolationSourceFrame != NULL) {
+            BOOL queuedInterpolation = [self stageInterpolatedFrameFromPreviousSource:previousInterpolationSourceFrame
+                                                  toSource:imageBuffer
+                                             frameSequence:sourceSequence
+                                             enqueueTimeMs:frameContext->enqueueTimeMs
+                                              frameNumber:frameContext->frameNumber
+                                        displayRefreshRate:_lastDisplayRefreshRate
+                                                measureOnly:measureInterpolationOnly];
             if (!queuedInterpolation && _interpolationStagingSequence == sourceSequence) {
                 _interpolationStagingSequence = 0;
             }
+        } else if (sourceSequence == 1 && _requestedFrameInterpolationMode != MLRequestedVideoFrameInterpolationModeOff) {
+            _activeFrameInterpolationEngine = MLActiveVideoFrameInterpolationEngineNone;
+            [self logActiveFrameInterpolationEngine:_activeFrameInterpolationEngine
+                                             report:MLVideoFrameInterpolationReportWaitingForSourceFrame
+                                             reason:@"waiting for a previously presented source frame"];
         }
-        CVBufferRelease(previousInterpolationSourceFrame);
-    } else if (previousInterpolationSourceFrame != NULL) {
-        CVBufferRelease(previousInterpolationSourceFrame);
-    } else if (sourceSequence == 1 && _requestedFrameInterpolationMode != MLRequestedVideoFrameInterpolationModeOff) {
-        _activeFrameInterpolationEngine = MLActiveVideoFrameInterpolationEngineNone;
-        [self logActiveFrameInterpolationEngine:_activeFrameInterpolationEngine
-                                         report:MLVideoFrameInterpolationReportWaitingForSourceFrame
-                                         reason:@"waiting for a previously presented source frame"];
     }
-
-    [self requestEnhancedDraw];
+    if (previousInterpolationSourceFrame) CVBufferRelease(previousInterpolationSourceFrame);
+    [self requestEnhancedDrawForGeneration:frameContext->presentationGeneration];
 }
 
-- (BOOL)createDecompressionSession {
-    [self teardownDecompressionSession];
-
-    VTDecompressionOutputCallbackRecord callbackRecord;
-    callbackRecord.decompressionOutputCallback = decompressionOutputCallback;
-    callbackRecord.decompressionOutputRefCon = (__bridge void *)self;
+- (VTDecompressionSessionRef)createDecompressionSessionForDescription:(CMVideoFormatDescriptionRef)description
+                                                                 codec:(int)codec
+                                                                  mode:(MLActiveVideoRendererMode)mode
+                                                                   hdr:(BOOL)hdr CF_RETURNS_RETAINED
+{
+    VTDecompressionSessionRef session = NULL;
 
     NSMutableDictionary *destinationImageBufferAttributes = [@{
         (id)kCVPixelBufferMetalCompatibilityKey: @YES,
         (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
     } mutableCopy];
 
-    if (_activeRendererMode == MLActiveVideoRendererModeEnhanced) {
-        if ((videoFormat & VIDEO_FORMAT_MASK_YUV444) && (videoFormat & VIDEO_FORMAT_MASK_10BIT)) {
+    if (mode == MLActiveVideoRendererModeEnhanced) {
+        if ((codec & VIDEO_FORMAT_MASK_YUV444) && (codec & VIDEO_FORMAT_MASK_10BIT)) {
             destinationImageBufferAttributes[(id)kCVPixelBufferPixelFormatTypeKey] =
                 @(kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange);
-        } else if (videoFormat & VIDEO_FORMAT_MASK_YUV444) {
+        } else if (codec & VIDEO_FORMAT_MASK_YUV444) {
             destinationImageBufferAttributes[(id)kCVPixelBufferPixelFormatTypeKey] =
                 @(kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange);
-        } else if (videoFormat & VIDEO_FORMAT_MASK_10BIT) {
+        } else if (codec & VIDEO_FORMAT_MASK_10BIT) {
             destinationImageBufferAttributes[(id)kCVPixelBufferPixelFormatTypeKey] =
                 @(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
         } else {
@@ -3915,17 +4028,18 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
     }
 
     OSStatus status = VTDecompressionSessionCreate(kCFAllocatorDefault,
-                                                   formatDesc,
+                                                   description,
                                                    NULL,
                                                    (__bridge CFDictionaryRef)destinationImageBufferAttributes,
-                                                   &callbackRecord,
-                                                   &_decompressionSession);
-    if (status != noErr) {
+                                                   NULL,
+                                                   &session);
+    if (status != noErr || !session) {
         Log(LOG_E, @"VTDecompressionSessionCreate failed: %d", (int)status);
-        return NO;
+        MLRetireDecoder(session);
+        return NULL;
     }
 
-    status = VTSessionSetProperty(_decompressionSession,
+    status = VTSessionSetProperty(session,
                                   kVTDecompressionPropertyKey_RealTime,
                                   kCFBooleanTrue);
     if (status != noErr) {
@@ -3933,7 +4047,7 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
     }
 
     if (@available(macOS 11.0, *)) {
-        status = VTSessionSetProperty(_decompressionSession,
+        status = VTSessionSetProperty(session,
                                       kVTDecompressionPropertyKey_PropagatePerFrameHDRDisplayMetadata,
                                       kCFBooleanTrue);
         if (status != noErr) {
@@ -3941,7 +4055,7 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
         }
     }
     if (@available(macOS 14.0, *)) {
-        status = VTSessionSetProperty(_decompressionSession,
+        status = VTSessionSetProperty(session,
                                       kVTDecompressionPropertyKey_GeneratePerFrameHDRDisplayMetadata,
                                       kCFBooleanTrue);
         if (status != noErr) {
@@ -3950,24 +4064,23 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
     }
 
     CFTypeRef hardwareDecodeValue = NULL;
-    status = VTSessionCopyProperty(_decompressionSession,
+    status = VTSessionCopyProperty(session,
                                    kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
                                    NULL,
                                    &hardwareDecodeValue);
     if (status == noErr && hardwareDecodeValue != NULL && CFGetTypeID(hardwareDecodeValue) == CFBooleanGetTypeID()) {
         Log(LOG_I, @"[video] VT decode session ready: hardware=%d hdr=%d renderer=%@",
             CFBooleanGetValue(hardwareDecodeValue) ? 1 : 0,
-            _enableHdr ? 1 : 0,
-            [self activeRendererModeName:_activeRendererMode]);
-        CFRelease(hardwareDecodeValue);
+            hdr ? 1 : 0,
+            [self activeRendererModeName:mode]);
     } else {
         Log(LOG_I, @"[video] VT decode session ready: hardware=unknown hdr=%d renderer=%@ status=%d",
-            _enableHdr ? 1 : 0,
-            [self activeRendererModeName:_activeRendererMode],
+            hdr ? 1 : 0,
+            [self activeRendererModeName:mode],
             (int)status);
     }
-
-    return YES;
+    if (hardwareDecodeValue) CFRelease(hardwareDecodeValue);
+    return session;
 }
 
 - (float)requestedScaleFactorForSourceWidth:(NSUInteger)sourceWidth
@@ -4835,6 +4948,7 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
             if (!CMTIME_IS_NUMERIC(inputTimestamp) || !CMTIME_IS_NUMERIC(previousTimestamp) ||
                 CMTimeCompare(inputTimestamp, previousTimestamp) <= 0) return NO;
             NSUInteger generation = _interpolationProcessGeneration;
+            uint64_t presentationGeneration = _actualPresentationState.generation;
             uint64_t startedAtMs = _interpolationStagingStartedAtMs;
             uint64_t budgetMs = _interpolationStagingBudgetMs;
             _interpolationProcessInFlight = YES;
@@ -4914,7 +5028,8 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
                             MLEnhancementMayPublish(generation, self->_interpolationProcessGeneration,
                                 sourceSequence, self->_currentFrameSequence, self->_currentFrame == input,
                                 self->_lastPresentedFrameSequence == sourceSequence);
-                        if (self->_interpolationStagingSequence == sourceSequence)
+                        if (presentationGeneration == self->_actualPresentationState.generation &&
+                            self->_interpolationStagingSequence == sourceSequence)
                             self->_interpolationStagingSequence = 0;
                         if (measureOnly || !current || !interpolatedFrame || self->_interpolationSuspended ||
                             !MLEnhancementShouldWait(true, startedAtMs, LiGetMillis(), budgetMs)) {
@@ -4950,7 +5065,7 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
                             }
                         }
                     }
-                    [self requestEnhancedDraw];
+                    [self requestEnhancedDrawForGeneration:presentationGeneration];
                 }
             });
             return YES;
@@ -5373,6 +5488,7 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
             CMTime inputTimestamp = CMTIME_IS_NUMERIC(presentationTimeStamp) ? presentationTimeStamp : kCMTimeZero;
             id processor = _frameProcessor;
             NSUInteger generation = _enhancementProcessGeneration;
+            uint64_t presentationGeneration = _actualPresentationState.generation;
             _enhancementProcessInFlight = YES;
             _enhancementTaskSourceFrame = sourceFrame;
             _enhancementTaskSequence = frameSequence;
@@ -5485,7 +5601,7 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
                         }
                     }
                     if (output) CVBufferRelease(output);
-                    if (retryDraw) [self requestEnhancedDraw];
+                    if (retryDraw) [self requestEnhancedDrawForGeneration:presentationGeneration];
                 }
             });
         }
@@ -5654,6 +5770,7 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
             targetTexture = _upscaledTexture;
         }
 
+        if (!targetTexture) return NO;
         [_spatialScaler setColorTexture:sourceTexture];
         [_spatialScaler setOutputTexture:targetTexture];
         [_spatialScaler encodeToCommandBuffer:commandBuffer];
@@ -5670,6 +5787,16 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
 }
 
 - (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {
+}
+
+- (void)recordEncodingFailureForGeneration:(uint64_t)generation
+{
+    @synchronized(self) {
+        if (generation != _actualPresentationState.generation) return;
+        os_unfair_lock_lock(&_statsLock);
+        _submitProgress.encodeFailures++;
+        os_unfair_lock_unlock(&_statsLock);
+    }
 }
 
 - (void)drawInMTKView:(MTKView *)view {
@@ -5689,15 +5816,23 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
     uint64_t frameSequence = 0;
     BOOL presentingInterpolatedFrame = NO;
     BOOL hasInterpolatedPair = NO;
+    BOOL prioritizeSource = NO;
     CMTime framePresentationTimeStamp = kCMTimeInvalid;
     uint64_t observationGeneration = 0;
     dispatch_semaphore_t inflightSemaphore = nil;
     NSUInteger inflightLimit = 0;
     @synchronized(self) {
+        if (view != _metalView || _activeRendererMode != MLActiveVideoRendererModeEnhanced) return;
         observationGeneration = _actualPresentationState.generation;
         inflightSemaphore = _metalInflightSemaphore;
         inflightLimit = _metalInflightLimit;
         [self expireInterpolationStagingIfNeeded];
+        os_unfair_lock_lock(&_statsLock);
+        _submitProgress.drawCalls++;
+        if (_interpolationStagingSequence && _interpolationStagingSequence == _currentFrameSequence) {
+            _submitProgress.stagingWaits++;
+        }
+        os_unfair_lock_unlock(&_statsLock);
         // A refresh retry must not run SR/MetalFX again on an already submitted
         // source. Wait for staging so the source cannot overtake its midpoint.
         if (!MLPresentationNeedsDraw(_currentFrameSequence, _interpolationStagingSequence,
@@ -5726,6 +5861,10 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
                 presentingInterpolatedFrame = YES;
             }
         }
+        prioritizeSource = MLEnhancementNeedsSourceProgress(
+            _waitingForEnhancedSourceSequence, frameSequence, presentingInterpolatedFrame);
+        if (_enhancementResultFrame && _enhancementResultSourceFrame == frame &&
+            _enhancementResultSequence == frameSequence) prioritizeSource = NO;
     }
 
     CVImageBufferRef presentationFrame = interpolatedFrame != NULL ? interpolatedFrame : frame;
@@ -5735,19 +5874,30 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
 
     if (inflightSemaphore != nil &&
         dispatch_semaphore_wait(inflightSemaphore, DISPATCH_TIME_NOW) != 0) {
-        _inflightBackpressureCount += 1;
-        uint64_t nowMs = LiGetMillis();
-        if (_lastInflightBackpressureLogMs == 0 || nowMs - _lastInflightBackpressureLogMs >= 1000) {
-            Log(LOG_W, @"[video] Enhanced inflight backpressure count=%lu depth=%lu (before enhancement)",
-                (unsigned long)_inflightBackpressureCount, (unsigned long)inflightLimit);
-            _lastInflightBackpressureLogMs = nowMs;
-            _inflightBackpressureCount = 0;
+        @synchronized(self) {
+            if (observationGeneration == _actualPresentationState.generation) {
+                os_unfair_lock_lock(&_statsLock);
+                _submitProgress.gpuBusy++;
+                os_unfair_lock_unlock(&_statsLock);
+                _inflightBackpressureCount += 1;
+                uint64_t nowMs = LiGetMillis();
+                if (_lastInflightBackpressureLogMs == 0 || nowMs - _lastInflightBackpressureLogMs >= 1000) {
+                    Log(LOG_W, @"[video] Enhanced inflight backpressure count=%lu depth=%lu (before enhancement)",
+                        (unsigned long)_inflightBackpressureCount, (unsigned long)inflightLimit);
+                    _lastInflightBackpressureLogMs = nowMs;
+                    _inflightBackpressureCount = 0;
+                }
+            }
         }
         if (interpolatedFrame) CVBufferRelease(interpolatedFrame);
         if (frame) CVBufferRelease(frame);
         return;
     }
     BOOL submittedCommandBuffer = NO;
+    CVImageBufferRef processedFrame = NULL;
+    CVMetalTextureRef primaryTextureRef = NULL;
+    CVMetalTextureRef secondaryTextureRef = NULL;
+    __attribute__((objc_precise_lifetime)) id cacheOwner = nil;
     @try {
         // Lazy init pipeline
         if (!_computePipelineState) {
@@ -5766,15 +5916,12 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
         }
         id textureCacheLifetime = (__bridge_transfer id)cacheSnapshot;
         if (!_computePipelineState || textureCacheLifetime == nil) {
-            if (interpolatedFrame) {
-                CVBufferRelease(interpolatedFrame);
-            }
-            if (frame) {
-                CVBufferRelease(frame);
-            }
+            [self recordEncodingFailureForGeneration:observationGeneration];
             return;
         }
-        CVMetalTextureCacheRef textureCache = (__bridge CVMetalTextureCacheRef)textureCacheLifetime;
+        // Keep the cache until the CVMetalTexture references have been released in @finally.
+        cacheOwner = textureCacheLifetime;
+        CVMetalTextureCacheRef textureCache = (__bridge CVMetalTextureCacheRef)cacheOwner;
 
         const NSUInteger sourceWidth = CVPixelBufferGetWidth(presentationFrame);
         const NSUInteger sourceHeight = CVPixelBufferGetHeight(presentationFrame);
@@ -5800,28 +5947,43 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
                                              scaleFactor:&resolvedScaleFactor
                                                   reason:&enhancementReason
                                                   report:&enhancementReport];
-        _activeEnhancementEngine = resolvedEngine;
-        if (resolvedEngine != MLActiveVideoEnhancementEngineVTLowLatencySuperResolution &&
-            resolvedEngine != MLActiveVideoEnhancementEngineVTQualitySuperResolution) {
-            [self logActiveEnhancementEngine:_activeEnhancementEngine reason:enhancementReason report:enhancementReport];
-        }
-
         BOOL enhancementWarmupPending = NO;
         BOOL enhancementProcessingPending = NO;
         BOOL waitForEnhancedOutput = NO;
-        CVImageBufferRef processedFrame = [self copyFrameUsingFrameProcessorIfNeeded:presentationFrame
-                                                                   activeEnhancement:_activeEnhancementEngine
-                                                                        scaleFactor:resolvedScaleFactor
-                                                                       frameSequence:frameSequence
-                                                               presentationTimeStamp:framePresentationTimeStamp
-                                                                    interpolatedFrame:presentingInterpolatedFrame
-                                                                      warmupPending:&enhancementWarmupPending
-                                                                  processingPending:&enhancementProcessingPending
-                                                                      waitForOutput:&waitForEnhancedOutput];
-        if (waitForEnhancedOutput) {
-            if (interpolatedFrame) CVBufferRelease(interpolatedFrame);
-            if (frame) CVBufferRelease(frame);
-            return; // @finally returns the unused GPU slot; CVDisplayLink retries.
+        @synchronized(self) {
+            if (observationGeneration != _actualPresentationState.generation) return;
+            _activeEnhancementEngine = resolvedEngine;
+            if (resolvedEngine != MLActiveVideoEnhancementEngineVTLowLatencySuperResolution &&
+                resolvedEngine != MLActiveVideoEnhancementEngineVTQualitySuperResolution) {
+                [self logActiveEnhancementEngine:_activeEnhancementEngine reason:enhancementReason report:enhancementReport];
+            }
+
+            if (prioritizeSource &&
+                (resolvedEngine == MLActiveVideoEnhancementEngineVTLowLatencySuperResolution ||
+                 resolvedEngine == MLActiveVideoEnhancementEngineVTQualitySuperResolution)) {
+                // Keep the VT session and its breaker intact during spatial fallback.
+                enhancementProcessingPending = YES;
+                os_unfair_lock_lock(&_statsLock);
+                _submitProgress.sourceBypasses++;
+                os_unfair_lock_unlock(&_statsLock);
+            } else {
+                processedFrame = [self copyFrameUsingFrameProcessorIfNeeded:presentationFrame
+                                                         activeEnhancement:_activeEnhancementEngine
+                                                               scaleFactor:resolvedScaleFactor
+                                                             frameSequence:frameSequence
+                                                     presentationTimeStamp:framePresentationTimeStamp
+                                                         interpolatedFrame:presentingInterpolatedFrame
+                                                             warmupPending:&enhancementWarmupPending
+                                                         processingPending:&enhancementProcessingPending
+                                                             waitForOutput:&waitForEnhancedOutput];
+            }
+            if (waitForEnhancedOutput) {
+                if (!presentingInterpolatedFrame) _waitingForEnhancedSourceSequence = frameSequence;
+                os_unfair_lock_lock(&_statsLock);
+                _submitProgress.srWaits++;
+                os_unfair_lock_unlock(&_statsLock);
+                return;
+            }
         }
         if (processedFrame == NULL &&
             (_activeEnhancementEngine == MLActiveVideoEnhancementEngineVTLowLatencySuperResolution ||
@@ -5860,21 +6022,11 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
 
         id<MTLCommandBuffer> commandBuffer = [_commandQueue commandBuffer];
         if (commandBuffer == nil) {
-            if (processedFrame) {
-                CVBufferRelease(processedFrame);
-            }
-            if (interpolatedFrame) {
-                CVBufferRelease(interpolatedFrame);
-            }
-            if (frame) {
-                CVBufferRelease(frame);
-            }
+            [self recordEncodingFailureForGeneration:observationGeneration];
             return;
         }
 
         id<MTLTexture> sourceRGBTexture = nil;
-        CVMetalTextureRef primaryTextureRef = NULL;
-        CVMetalTextureRef secondaryTextureRef = NULL;
 
         if (planeCount >= 2) {
             const size_t lumaWidth = CVPixelBufferGetWidthOfPlane(workingFrame, 0);
@@ -5922,7 +6074,15 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
                                                                                 height:workingHeight
                                                                            pixelFormat:intermediatePixelFormat];
 
+                if (!yTexture || !uvTexture || !intermediateTexture) {
+                    [self recordEncodingFailureForGeneration:observationGeneration];
+                    return;
+                }
                 id<MTLComputeCommandEncoder> computeEncoder = [commandBuffer computeCommandEncoder];
+                if (!computeEncoder) {
+                    [self recordEncodingFailureForGeneration:observationGeneration];
+                    return;
+                }
                 [computeEncoder setComputePipelineState:_computePipelineState];
                 [computeEncoder setTexture:yTexture atIndex:0];
                 [computeEncoder setTexture:uvTexture atIndex:1];
@@ -5970,26 +6130,21 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
 
             id<CAMetalDrawable> drawable = view.currentDrawable;
             if (drawable == nil) {
-                _drawableUnavailableCount += 1;
-                uint64_t nowMs = LiGetMillis();
-                if (_lastDrawableUnavailableLogMs == 0 || nowMs - _lastDrawableUnavailableLogMs >= 1000) {
-                    Log(LOG_W, @"[video] Enhanced drawable unavailable count=%lu windowVisible=%d occluded=%d",
-                        (unsigned long)_drawableUnavailableCount,
-                        (_view.window != nil && _view.window.isVisible) ? 1 : 0,
-                        (_view.window != nil && ((_view.window.occlusionState & NSWindowOcclusionStateVisible) != 0)) ? 0 : 1);
-                    _lastDrawableUnavailableLogMs = nowMs;
-                    _drawableUnavailableCount = 0;
-                }
-                if (primaryTextureRef) CFRelease(primaryTextureRef);
-                if (secondaryTextureRef) CFRelease(secondaryTextureRef);
-                if (processedFrame) {
-                    CVBufferRelease(processedFrame);
-                }
-                if (interpolatedFrame) {
-                    CVBufferRelease(interpolatedFrame);
-                }
-                if (frame) {
-                    CVBufferRelease(frame);
+                @synchronized(self) {
+                    if (observationGeneration != _actualPresentationState.generation) return;
+                    os_unfair_lock_lock(&_statsLock);
+                    _submitProgress.drawableMisses++;
+                    os_unfair_lock_unlock(&_statsLock);
+                    _drawableUnavailableCount += 1;
+                    uint64_t nowMs = LiGetMillis();
+                    if (_lastDrawableUnavailableLogMs == 0 || nowMs - _lastDrawableUnavailableLogMs >= 1000) {
+                        Log(LOG_W, @"[video] Enhanced drawable unavailable count=%lu windowVisible=%d occluded=%d",
+                            (unsigned long)_drawableUnavailableCount,
+                            (_view.window != nil && _view.window.isVisible) ? 1 : 0,
+                            (_view.window != nil && ((_view.window.occlusionState & NSWindowOcclusionStateVisible) != 0)) ? 0 : 1);
+                        _lastDrawableUnavailableLogMs = nowMs;
+                        _drawableUnavailableCount = 0;
+                    }
                 }
                 return;
             }
@@ -6010,10 +6165,11 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
                 }
             }
 
-            if (!usedMetalFX) {
-                [self encodePresentFromTexture:sourceRGBTexture
-                                    toDrawable:drawable
-                                  commandBuffer:commandBuffer];
+            if (!usedMetalFX && ![self encodePresentFromTexture:sourceRGBTexture
+                                                     toDrawable:drawable
+                                                   commandBuffer:commandBuffer]) {
+                [self recordEncodingFailureForGeneration:observationGeneration];
+                return;
             }
 
             // What the scalers made of this frame, charged where their pixels are drawn.
@@ -6054,22 +6210,6 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
                                                           scaledInputHeight,
                                                           scaledOutputWidth,
                                                           scaledOutputHeight);
-            if (scalingEvidence.reachedDisplay) {
-                _activeWndVideoStats.scaledFrames += 1;
-                _activeWndVideoStats.scaledOutputWidth = scalingEvidence.outputWidth;
-                _activeWndVideoStats.scaledOutputHeight = scalingEvidence.outputHeight;
-            }
-
-            NSUInteger presentedCount = 0;
-            if (!presentingInterpolatedFrame && frameSequence != 0) {
-                @synchronized(self) {
-                    if (frameSequence != _lastPresentedFrameSequence) {
-                        _lastPresentedFrameSequence = frameSequence;
-                        _enhancedStartupPresentedFrameCount += 1;
-                        presentedCount = _enhancedStartupPresentedFrameCount;
-                    }
-                }
-            }
 
             CFTimeInterval submittedAt = CACurrentMediaTime();
             BOOL actuallyScaled = scalingEvidence.reachedDisplay;
@@ -6097,69 +6237,78 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
             } else {
                 [commandBuffer presentDrawable:drawable];
             }
-            [commandBuffer commit];
-            submittedCommandBuffer = YES;
+            @synchronized(self) {
+                if (observationGeneration != _actualPresentationState.generation || view != _metalView) return;
+                [commandBuffer commit];
+                submittedCommandBuffer = YES;
+            }
 
-            if (presentingInterpolatedFrame) {
-                @synchronized(self) {
-                    if (_pendingInterpolatedForSourceSequence == frameSequence) {
+            NSUInteger presentedCount = 0;
+            @synchronized(self) {
+                if (observationGeneration == _actualPresentationState.generation) {
+                    if (!presentingInterpolatedFrame && frame && frameSequence && frameSequence != _lastPresentedFrameSequence) {
+                        _lastPresentedFrameSequence = frameSequence;
+                        presentedCount = ++_enhancedStartupPresentedFrameCount;
+                        _waitingForEnhancedSourceSequence = 0;
+                        [self cachePresentedInterpolationSourceFrame:frame presentationTimeStamp:framePresentationTimeStamp];
+                        if (_deferredCurrentSourceSequence == frameSequence) {
+                            _deferredCurrentSourceSequence = 0;
+                            if (_pendingInterpolatedFrame) {
+                                CVBufferRelease(_pendingInterpolatedFrame);
+                                _pendingInterpolatedFrame = NULL;
+                            }
+                            _pendingInterpolatedPresented = NO;
+                            _pendingInterpolatedForSourceSequence = 0;
+                            _pendingInterpolatedEnqueueTimeMs = 0;
+                            _pendingInterpolatedFrameNumber = 0;
+                        }
+                    } else if (presentingInterpolatedFrame && _pendingInterpolatedForSourceSequence == frameSequence) {
                         _pendingInterpolatedPresented = YES;
                     }
-                }
-            } else if (frame != NULL) {
-                [self cachePresentedInterpolationSourceFrame:frame presentationTimeStamp:framePresentationTimeStamp];
-                @synchronized(self) {
-                    if (_deferredCurrentSourceSequence == frameSequence) {
-                        _deferredCurrentSourceSequence = 0;
-                        if (_pendingInterpolatedFrame) {
-                            CVBufferRelease(_pendingInterpolatedFrame);
-                            _pendingInterpolatedFrame = NULL;
-                        }
-                        _pendingInterpolatedPresented = NO;
-                        _pendingInterpolatedForSourceSequence = 0;
-                        _pendingInterpolatedEnqueueTimeMs = 0;
-                        _pendingInterpolatedFrameNumber = 0;
+
+                    os_unfair_lock_lock(&_statsLock);
+                    if (scalingEvidence.reachedDisplay) {
+                        _activeWndVideoStats.scaledFrames += 1;
+                        _activeWndVideoStats.scaledOutputWidth = scalingEvidence.outputWidth;
+                        _activeWndVideoStats.scaledOutputHeight = scalingEvidence.outputHeight;
                     }
+
+                    MLPresentedFrameAccounting accounting =
+                        MLAccountingForPresentedFrame(presentingInterpolatedFrame, presentedCount > 0);
+
+                    if (accounting & MLPresentedFrameAccountingInterpolated) {
+                        _activeWndVideoStats.interpolatedFrames++;
+                    }
+
+                    if (accounting & MLPresentedFrameAccountingRendered) {
+                        uint64_t presentMs = LiGetMillis();
+                        [self recordRenderedFrameSampleAtTimeMs:presentMs enqueueTimeMs:frameEnqueueTimeMs];
+                    }
+                    os_unfair_lock_unlock(&_statsLock);
                 }
             }
-
-            MLPresentedFrameAccounting accounting =
-                MLAccountingForPresentedFrame(presentingInterpolatedFrame, presentedCount > 0);
-
-            if (accounting & MLPresentedFrameAccountingInterpolated) {
-                _activeWndVideoStats.interpolatedFrames++;
-            }
-
-            if (accounting & MLPresentedFrameAccountingRendered) {
+            if (presentedCount == 1) {
                 uint64_t presentMs = LiGetMillis();
-                [self recordRenderedFrameSampleAtTimeMs:presentMs enqueueTimeMs:frameEnqueueTimeMs];
-                if (presentedCount == 1) {
-                    unsigned long long startupMs = (_rendererStartTimeMs != 0 && presentMs >= _rendererStartTimeMs)
-                        ? (unsigned long long)(presentMs - _rendererStartTimeMs)
-                        : 0;
-                    unsigned long long queueAgeMs = (frameEnqueueTimeMs != 0 && presentMs >= frameEnqueueTimeMs)
-                        ? (unsigned long long)(presentMs - frameEnqueueTimeMs)
-                        : 0;
-                    Log(LOG_I, @"[video] Enhanced first present startup=%llums queueAge=%llums frame=%u",
-                        startupMs,
-                        queueAgeMs,
-                        (unsigned int)frameNumber);
-                }
+                unsigned long long startupMs = (_rendererStartTimeMs != 0 && presentMs >= _rendererStartTimeMs)
+                    ? (unsigned long long)(presentMs - _rendererStartTimeMs)
+                    : 0;
+                unsigned long long queueAgeMs = (frameEnqueueTimeMs != 0 && presentMs >= frameEnqueueTimeMs)
+                    ? (unsigned long long)(presentMs - frameEnqueueTimeMs)
+                    : 0;
+                Log(LOG_I, @"[video] Enhanced first present startup=%llums queueAge=%llums frame=%u",
+                    startupMs,
+                    queueAgeMs,
+                    (unsigned int)frameNumber);
             }
-        }
-
-        if (primaryTextureRef) CFRelease(primaryTextureRef);
-        if (secondaryTextureRef) CFRelease(secondaryTextureRef);
-        if (processedFrame) {
-            CVBufferRelease(processedFrame);
-        }
-        if (interpolatedFrame) {
-            CVBufferRelease(interpolatedFrame);
-        }
-        if (frame) {
-            CVBufferRelease(frame);
+        } else {
+            [self recordEncodingFailureForGeneration:observationGeneration];
         }
     } @finally {
+        if (primaryTextureRef) CFRelease(primaryTextureRef);
+        if (secondaryTextureRef) CFRelease(secondaryTextureRef);
+        if (processedFrame) CVBufferRelease(processedFrame);
+        if (interpolatedFrame) CVBufferRelease(interpolatedFrame);
+        if (frame) CVBufferRelease(frame);
         // No command buffer owns the permit on any pre-commit exit.
         if (inflightSemaphore != nil && !submittedCommandBuffer) {
             dispatch_semaphore_signal(inflightSemaphore);
@@ -6169,77 +6318,84 @@ void decompressionOutputCallback(void *decompressionOutputRefCon, void *sourceFr
 
 - (void)start
 {
-    _rendererStartTimeMs = LiGetMillis();
-    _enhancedStartupPacingUntilMs = _rendererStartTimeMs + kMLEnhancedStartupPacingWindowMs;
-    _enhancedStartupPresentedFrameCount = 0;
-    _didLogEnhancedStartupPacing = NO;
-
+    uint64_t generation;
+    @synchronized(self) {
+        if (!_acceptingFrames) return;
+        generation = _streamGeneration;
+    }
     void (^startBlock)(void) = ^{
-        NSScreen *screen = self->_view.window.screen;
-        CVReturn status = kCVReturnError;
-        if (self->_displayLink) {
-            CVDisplayLinkStop(self->_displayLink);
-            CVDisplayLinkRelease(self->_displayLink);
-            self->_displayLink = NULL;
-        }
-        if (screen != nil) {
-            CGDirectDisplayID displayId = getDisplayID(screen);
-            status = CVDisplayLinkCreateWithCGDisplay(displayId, &self->_displayLink);
-        } else {
-            status = CVDisplayLinkCreateWithActiveCGDisplays(&self->_displayLink);
-        }
-        if (status != kCVReturnSuccess) {
-            status = CVDisplayLinkCreateWithActiveCGDisplays(&self->_displayLink);
-        }
-        if (status != kCVReturnSuccess) {
-            Log(LOG_E, @"Failed to create CVDisplayLink: %d", status);
-            // M9 fix: bail out early. Without a display link the output callback
-            // would never fire and frames would never render; passing NULL to
-            // CVDisplayLinkSetOutputCallback / CVDisplayLinkStart is also
-            // undefined behavior.
-            return;
-        }
-
-        status = CVDisplayLinkSetOutputCallback(self->_displayLink, displayLinkCallback, (__bridge void * _Nullable)(self));
-        if (status != kCVReturnSuccess) {
-            Log(LOG_E, @"CVDisplayLinkSetOutputCallback() failed: %d", status);
-        }
-
-        status = CVDisplayLinkStart(self->_displayLink);
-        if (status != kCVReturnSuccess) {
-            Log(LOG_E, @"CVDisplayLinkStart() failed: %d", status);
-        } else {
-            unsigned long long startupMs = (unsigned long long)(LiGetMillis() - self->_rendererStartTimeMs);
+        @synchronized(self->_displayLinkLifecycle) {
+            // A stop or a new setup may have run while this block waited for main.
+            @synchronized(self) {
+                if (generation != self->_streamGeneration || !self->_acceptingFrames) return;
+            }
+            [self drainDisplayLink];
+            @synchronized(self) {
+                self->_rendererStartTimeMs = LiGetMillis();
+                self->_enhancedStartupPacingUntilMs = self->_rendererStartTimeMs + kMLEnhancedStartupPacingWindowMs;
+                self->_enhancedStartupPresentedFrameCount = 0;
+                self->_didLogEnhancedStartupPacing = NO;
+            }
+            NSScreen *screen = self->_view.window.screen;
+            CVDisplayLinkRef link = NULL;
+            CVReturn status = kCVReturnError;
+            if (screen) status = CVDisplayLinkCreateWithCGDisplay(getDisplayID(screen), &link);
+            if (status != kCVReturnSuccess) status = CVDisplayLinkCreateWithActiveCGDisplays(&link);
+            if (status != kCVReturnSuccess || !link) {
+                Log(LOG_E, @"Failed to create CVDisplayLink: %d", status);
+                return;
+            }
+            @synchronized(self) { self->_displayLink = link; }
+            // CoreVideo owns this block. Its weak reference is safe even if a
+            // delayed tick starts after the connection has released its renderer.
+            __weak VideoDecoderRenderer *weakRenderer = self;
+            status = CVDisplayLinkSetOutputHandler(link, ^CVReturn(CVDisplayLinkRef source,
+                    const CVTimeStamp *now, const CVTimeStamp *outputTime,
+                    CVOptionFlags flagsIn, CVOptionFlags *flagsOut) {
+                @autoreleasepool {
+                    VideoDecoderRenderer *renderer = weakRenderer;
+                    if (!renderer || ![renderer->_displayPullLock tryLock]) return kCVReturnSuccess;
+                    PML_CONNECTION_CONTEXT previous = LiGetThreadConnectionContext();
+                    @try {
+                        return displayLinkCallback(source, renderer);
+                    } @finally {
+                        LiSetThreadConnectionContext(previous);
+                        [renderer->_displayPullLock unlock];
+                    }
+                }
+            });
+            if (status != kCVReturnSuccess) {
+                Log(LOG_E, @"CVDisplayLinkSetOutputHandler() failed: %d", status);
+                [self drainDisplayLink];
+                return;
+            }
+            status = CVDisplayLinkStart(link);
+            if (status != kCVReturnSuccess) {
+                Log(LOG_E, @"CVDisplayLinkStart() failed: %d", status);
+                [self drainDisplayLink];
+                return;
+            }
             Log(LOG_I, @"[video] Display link started in %llums renderer=%@",
-                startupMs,
+                (unsigned long long)(LiGetMillis() - self->_rendererStartTimeMs),
                 [self activeRendererModeName:self->_activeRendererMode]);
         }
     };
-
-    if ([NSThread isMainThread]) {
-        startBlock();
-    } else {
-        // TODO: dispatch_sync on the main queue can deadlock if the main thread
-        // is blocked. Kept synchronous so the display link is started before
-        // start() returns, avoiding a race with an immediate stop().
-        dispatch_sync(dispatch_get_main_queue(), startBlock);
-    }
+    if ([NSThread isMainThread]) startBlock();
+    else dispatch_sync(dispatch_get_main_queue(), startBlock);
 }
 
-// TODO: Refactor this
-int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
-
 static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
-                                          const CVTimeStamp *inNow,
-                                          const CVTimeStamp *inOutputTime,
-                                          CVOptionFlags flagsIn,
-                                          CVOptionFlags *flagsOut,
-                                          void *displayLinkContext)
+                                    VideoDecoderRenderer *self)
 {
-    VideoDecoderRenderer *self = (__bridge VideoDecoderRenderer *)displayLinkContext;
+    uint64_t streamGeneration;
+    PML_DEPACKETIZER_CONTEXT depacketizerCtx;
+    @synchronized(self) {
+        if (!self->_acceptingFrames || self->_compatibilityPending || displayLink != self->_displayLink) return kCVReturnSuccess;
+        streamGeneration = self->_streamGeneration;
+        depacketizerCtx = (PML_DEPACKETIZER_CONTEXT)self.depacketizerContext;
+    }
     [self->_pacer signalVsync];
     [self performWatchdogEnhancedDraw];
-    PML_DEPACKETIZER_CONTEXT depacketizerCtx = (PML_DEPACKETIZER_CONTEXT)self.depacketizerContext;
     if (depacketizerCtx == NULL) {
         return kCVReturnSuccess;
     }
@@ -6250,17 +6406,14 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
     VIDEO_FRAME_HANDLE handle;
     PDECODE_UNIT du;
     BOOL dequeuedAny = NO;
-    double displayRefreshRate = 0.0;
-    if (self->_displayLink != NULL) {
-        double refreshPeriod = CVDisplayLinkGetActualOutputVideoRefreshPeriod(self->_displayLink);
-        if (refreshPeriod > 0.0) {
-            displayRefreshRate = 1.0 / refreshPeriod;
-        }
-    }
+    double refreshPeriod = CVDisplayLinkGetActualOutputVideoRefreshPeriod(displayLink);
+    double displayRefreshRate = refreshPeriod > 0.0 ? 1.0 / refreshPeriod : 0.0;
+    int desiredPendingFrames;
     @synchronized(self) {
+        if (streamGeneration != self->_streamGeneration || displayLink != self->_displayLink) return kCVReturnSuccess;
         self->_lastDisplayRefreshRate = displayRefreshRate;
+        desiredPendingFrames = [self desiredPendingFramesForDisplayRefreshRate:displayRefreshRate];
     }
-    int desiredPendingFrames = [self desiredPendingFramesForDisplayRefreshRate:displayRefreshRate];
     if (self->_lastLoggedPendingTarget != desiredPendingFrames) {
         self->_lastLoggedPendingTarget = desiredPendingFrames;
         Log(LOG_I, @"[diag] Renderer pacing target updated: pending=%d framePacing=%ld mode=%ld buffer=%ld responsiveness=%d compatibility=%d vsync=%d sdrCompat=%d display=%.2fHz stream=%d",
@@ -6276,7 +6429,21 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
             self.frameRate);
     }
 
-    while (LiPollNextVideoFrameCtx(depacketizerCtx, &handle, &du)) {
+    while (YES) {
+        BOOL refresh;
+        MLActiveVideoRendererMode rendererMode;
+        @synchronized(self) {
+            if (streamGeneration != self->_streamGeneration || displayLink != self->_displayLink ||
+                self->_compatibilityPending) return kCVReturnSuccess;
+            refresh = self->_decoderRefreshPending;
+            self->_decoderRefreshPending = NO;
+            rendererMode = self->_activeRendererMode;
+        }
+        if (refresh) {
+            requestDecoderRefreshCtx(depacketizerCtx);
+            return kCVReturnSuccess;
+        }
+        if (!LiPollNextVideoFrameCtx(depacketizerCtx, &handle, &du)) break;
         dequeuedAny = YES;
 
         // Cache fields before LiCompleteVideoFrame() frees the decode unit.
@@ -6284,6 +6451,7 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
         const uint64_t receiveTimeMs = du->receiveTimeMs;
         const unsigned int presentationTimeMs = du->presentationTimeMs;
         const int fullLengthBytes = du->fullLength;
+        const int frameNumber = du->frameNumber;
         const uint64_t nowMs = LiGetMillis();
 
         if (self->_remainingDequeuedFrameLogCount > 0) {
@@ -6297,90 +6465,35 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
         self->_lastDequeuedFrameMs = nowMs;
         self->_lastIdleLogMs = 0;
 
-        if (!self->_lastFrameNumber) {
+        uint16_t closedIntervals[kMLRenderIntervalSampleCapacity];
+        NSUInteger intervalCount = 0;
+        VideoStats completedStats = {0};
+        MLSubmitProgress progress = {0};
+        os_unfair_lock_lock(&self->_statsLock);
+        if (streamGeneration != self->_streamGeneration) {
+            os_unfair_lock_unlock(&self->_statsLock);
+            LiCompleteVideoFrameCtx(depacketizerCtx, handle, DR_NEED_IDR);
+            return kCVReturnSuccess;
+        }
+        if (!self->_activeWndVideoStats.receivedFrames || nowMs < self->_activeWndVideoStats.measurementStartTimestamp) {
             self->_activeWndVideoStats.measurementStartTimestamp = nowMs;
-            self->_lastFrameNumber = du->frameNumber;
+            self->_lastFrameNumber = (uint32_t)frameNumber;
         } else {
-            self->_activeWndVideoStats.networkDroppedFrames += du->frameNumber - (self->_lastFrameNumber + 1);
-            self->_activeWndVideoStats.totalFrames += du->frameNumber - (self->_lastFrameNumber + 1);
-            self->_lastFrameNumber = du->frameNumber;
+            uint32_t missing = MLVideoFrameGap(&self->_lastFrameNumber, (uint32_t)frameNumber);
+            self->_activeWndVideoStats.networkDroppedFrames += missing;
+            self->_activeWndVideoStats.totalFrames += missing;
         }
 
         uint64_t now = nowMs;
         if (now - self->_activeWndVideoStats.measurementStartTimestamp >= 1000) {
-            self->_activeWndVideoStats.totalFps = (float)self->_activeWndVideoStats.totalFrames;
-            self->_activeWndVideoStats.receivedFps = (float)self->_activeWndVideoStats.receivedFrames;
-            self->_activeWndVideoStats.decodedFps = (float)self->_activeWndVideoStats.decodedFrames;
-            self->_activeWndVideoStats.renderedFps = (float)self->_activeWndVideoStats.renderedFrames;
-            self->_activeWndVideoStats.interpolatedFps = (float)self->_activeWndVideoStats.interpolatedFrames;
-            self->_activeWndVideoStats.scaledFps = (float)self->_activeWndVideoStats.scaledFrames;
-
-            self->_activeWndVideoStats.jitterMs = self->_jitterMsEstimate;
-            self->_activeWndVideoStats.renderedFpsOnePercentLow = MLComputeRenderedOnePercentLowFps(self->_renderIntervalSamples,
-                                                                                                   self->_renderIntervalSampleCount);
-
-            VideoStats completedStats = self->_activeWndVideoStats;
-            completedStats.lastUpdatedTimestamp = now;
+            completedStats = self->_activeWndVideoStats;
+            completedStats.jitterMs = self->_jitterMsEstimate;
+            MLFinishVideoWindow(&completedStats, now, self.completedVideoStats);
+            intervalCount = self->_renderIntervalSampleCount;
+            memcpy(closedIntervals, self->_renderIntervalSamples, intervalCount * sizeof(*closedIntervals));
+            progress = self->_submitProgress;
+            self->_submitProgress = (MLSubmitProgress){0};
             self->_videoStats = completedStats;
-            self.completedVideoStats = completedStats;
-            Log(LOG_I, @"[video] Stream submit window source=%u submitted=%u interpolated=%u queueAvg=%.3fms decodeAvg=%.3fms pending=%d",
-                completedStats.receivedFrames, completedStats.renderedFrames, completedStats.interpolatedFrames,
-                completedStats.renderedFrames ? (double)completedStats.totalRenderTime / completedStats.renderedFrames : 0.0,
-                completedStats.decodedFrames ? (double)completedStats.totalDecodeTime / completedStats.decodedFrames : 0.0,
-                LiGetPendingVideoFramesCtx(depacketizerCtx));
-
-            [self publishVideoCadenceRuntimeReadoutWithSourceFps:completedStats.receivedFps
-                                                       outputFps:completedStats.renderedFps
-                                                  interpolatedFps:completedStats.interpolatedFps
-                                                       refreshHz:self->_lastDisplayRefreshRate];
-
-            // Blend this window's measured source rate into the cadence EMA. Only real
-            // received frames count -- the interpolated counter is a separate window -- and
-            // only while the interpolating engine is the one deciding holds, so a stream
-            // that never admitted it starts from a clean answer. A window with fewer than
-            // four frames is pause or startup, not a rate: reading it in would dip the EMA
-            // on every engine backoff and the hold would chase its own shadow.
-            // Bare ivars are only legal inside an Objective-C method; this runs in the
-            // C display-link callback, where self is a bridged pointer, so reach the
-            // fields the way the rest of this callback does.
-            if (self->_activeFrameInterpolationEngine == MLActiveVideoFrameInterpolationEngineVTLowLatency &&
-                completedStats.receivedFrames >= 4) {
-                double windowFps = (double)completedStats.receivedFrames;
-                if (self->_measuredSourceFpsEma <= 0.0) {
-                    self->_measuredSourceFpsEma = windowFps;
-                } else {
-                    self->_measuredSourceFpsEma = 0.5 * self->_measuredSourceFpsEma + 0.5 * windowFps;
-                }
-                if (fabs(self->_measuredSourceFpsEma - self->_lastLoggedMeasuredSourceFps) > 1.0) {
-                    Log(LOG_I, @"[video] Measured source cadence: %.1f FPS over a %d FPS agreement (window %.0f)",
-                        self->_measuredSourceFpsEma, (int)self.frameRate, windowFps);
-                    self->_lastLoggedMeasuredSourceFps = self->_measuredSourceFpsEma;
-                }
-            }
-
-            // The interpolation counter is the other half of the production answer, and it
-            // blends with the same window rule: the snap must not assume one interpolated
-            // frame per source frame when the measured success rate says otherwise.
-            if (self->_activeFrameInterpolationEngine == MLActiveVideoFrameInterpolationEngineVTLowLatency &&
-                completedStats.receivedFrames >= 4) {
-                double interpWindowFps = (double)completedStats.interpolatedFrames;
-                if (self->_measuredInterpolatedFpsEma <= 0.0) {
-                    self->_measuredInterpolatedFpsEma = interpWindowFps;
-                } else {
-                    // Slower blend than the source rate: the interpolation success rate is
-                    // bursty, and a one-second window that lands on a VT backoff swings the
-                    // raw counter by more than a whole cadence grid. The 0.5 blend tracked
-                    // that swing into the snap, which is how the grid wobbled across its
-                    // boundary; 0.25 keeps the production answer from riding the burst.
-                    self->_measuredInterpolatedFpsEma = 0.75 * self->_measuredInterpolatedFpsEma + 0.25 * interpWindowFps;
-                }
-                if (fabs(self->_measuredInterpolatedFpsEma - self->_lastLoggedMeasuredInterpolatedFps) > 1.0) {
-                    Log(LOG_I, @"[video] Measured interpolation cadence: %.1f FPS against a %.1f FPS source (window %.0f)",
-                        self->_measuredInterpolatedFpsEma, self->_measuredSourceFpsEma, interpWindowFps);
-                    self->_lastLoggedMeasuredInterpolatedFps = self->_measuredInterpolatedFpsEma;
-                }
-            }
-
             memset(&self->_activeWndVideoStats, 0, sizeof(VideoStats));
             self->_activeWndVideoStats.measurementStartTimestamp = now;
         }
@@ -6390,7 +6503,6 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
 
         if (fullLengthBytes > 0) {
             self->_activeWndVideoStats.receivedBytes += (uint64_t)fullLengthBytes;
-            [self->_bandwidthTracker addBytes:(NSUInteger)fullLengthBytes];
         }
 
         // RFC3550-style jitter estimate using frame timing deltas.
@@ -6409,19 +6521,109 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
             self->_activeWndVideoStats.framesWithHostProcessingLatency++;
         }
 
+        os_unfair_lock_unlock(&self->_statsLock);
+        if (fullLengthBytes > 0) {
+            [self->_bandwidthTracker addBytes:(NSUInteger)fullLengthBytes];
+        }
+        if (completedStats.lastUpdatedTimestamp) {
+            completedStats.renderedFpsOnePercentLow = MLComputeRenderedOnePercentLowFps(closedIntervals, intervalCount);
+            os_unfair_lock_lock(&self->_statsLock);
+            BOOL currentWindow = streamGeneration == self->_streamGeneration;
+            if (currentWindow) self.completedVideoStats = completedStats;
+            os_unfair_lock_unlock(&self->_statsLock);
+            if (!currentWindow) {
+                LiCompleteVideoFrameCtx(depacketizerCtx, handle, DR_NEED_IDR);
+                break;
+            }
+            Log(LOG_I, @"[video] Stream submit window source=%u submitted=%u interpolated=%u queueAvg=%.3fms decodeAvg=%.3fms pending=%d windowMs=%llu decodeAccepted=%u vtOutputs=%u",
+                completedStats.receivedFrames, completedStats.renderedFrames, completedStats.interpolatedFrames,
+                completedStats.renderedFrames ? (double)completedStats.totalRenderTime / completedStats.renderedFrames : 0.0,
+                completedStats.decodedFrames ? (double)completedStats.totalDecodeTime / completedStats.decodedFrames : 0.0,
+                LiGetPendingVideoFramesCtx(depacketizerCtx),
+                (unsigned long long)(now - completedStats.measurementStartTimestamp), completedStats.decodedFrames, progress.vtOutputs);
+            if (completedStats.receivedFrames && !completedStats.renderedFrames) {
+                Log(LOG_W, @"[video] No source submission endMs=%llu mode=%ld received=%u decodeAccepted=%u vtOutputs=%u interpolated=%u drawPosts=%u drawCalls=%u stagingWaits=%u srWaits=%u sourceBypasses=%u gpuBusy=%u drawableMisses=%u nativeBackpressure=%u sampleFailures=%u encodeFailures=%u",
+                    (unsigned long long)now, (long)rendererMode, completedStats.receivedFrames,
+                    completedStats.decodedFrames, progress.vtOutputs, completedStats.interpolatedFrames,
+                    progress.drawPosts, progress.drawCalls, progress.stagingWaits, progress.srWaits,
+                    progress.sourceBypasses, progress.gpuBusy, progress.drawableMisses,
+                    progress.nativeBackpressure, progress.sampleFailures, progress.encodeFailures);
+            }
+
+            @synchronized(self) {
+                currentWindow = streamGeneration == self->_streamGeneration && displayLink == self->_displayLink;
+                if (currentWindow) {
+                    [self publishVideoCadenceRuntimeReadoutWithSourceFps:completedStats.receivedFps
+                                                               outputFps:completedStats.renderedFps
+                                                          interpolatedFps:completedStats.interpolatedFps
+                                                               refreshHz:self->_lastDisplayRefreshRate];
+
+                    // Blend this window's measured source rate into the cadence EMA. Only real
+                    // received frames count -- the interpolated counter is a separate window -- and
+                    // only while the interpolating engine is the one deciding holds, so a stream
+                    // that never admitted it starts from a clean answer. A window with fewer than
+                    // four frames is pause or startup, not a rate: reading it in would dip the EMA
+                    // on every engine backoff and the hold would chase its own shadow.
+                    if (self->_activeFrameInterpolationEngine == MLActiveVideoFrameInterpolationEngineVTLowLatency &&
+                        completedStats.receivedFrames >= 4) {
+                        double windowFps = completedStats.receivedFps;
+                        if (self->_measuredSourceFpsEma <= 0.0) {
+                            self->_measuredSourceFpsEma = windowFps;
+                        } else {
+                            self->_measuredSourceFpsEma = 0.5 * self->_measuredSourceFpsEma + 0.5 * windowFps;
+                        }
+                        if (fabs(self->_measuredSourceFpsEma - self->_lastLoggedMeasuredSourceFps) > 1.0) {
+                            Log(LOG_I, @"[video] Measured source cadence: %.1f FPS over a %d FPS agreement (window %.0f)",
+                                self->_measuredSourceFpsEma, (int)self.frameRate, windowFps);
+                            self->_lastLoggedMeasuredSourceFps = self->_measuredSourceFpsEma;
+                        }
+                    }
+
+                    // The interpolation counter is the other half of the production answer, and it
+                    // blends with the same window rule: the snap must not assume one interpolated
+                    // frame per source frame when the measured success rate says otherwise.
+                    if (self->_activeFrameInterpolationEngine == MLActiveVideoFrameInterpolationEngineVTLowLatency &&
+                        completedStats.receivedFrames >= 4) {
+                        double interpWindowFps = completedStats.interpolatedFps;
+                        if (self->_measuredInterpolatedFpsEma <= 0.0) {
+                            self->_measuredInterpolatedFpsEma = interpWindowFps;
+                        } else {
+                            // Slower blend than the source rate: the interpolation success rate is
+                            // bursty, and a one-second window that lands on a VT backoff swings the
+                            // raw counter by more than a whole cadence grid. The 0.5 blend tracked
+                            // that swing into the snap, which is how the grid wobbled across its
+                            // boundary; 0.25 keeps the production answer from riding the burst.
+                            self->_measuredInterpolatedFpsEma = 0.75 * self->_measuredInterpolatedFpsEma + 0.25 * interpWindowFps;
+                        }
+                        if (fabs(self->_measuredInterpolatedFpsEma - self->_lastLoggedMeasuredInterpolatedFps) > 1.0) {
+                            Log(LOG_I, @"[video] Measured interpolation cadence: %.1f FPS against a %.1f FPS source (window %.0f)",
+                                self->_measuredInterpolatedFpsEma, self->_measuredSourceFpsEma, interpWindowFps);
+                            self->_lastLoggedMeasuredInterpolatedFps = self->_measuredInterpolatedFpsEma;
+                        }
+                    }
+                }
+            }
+            if (!currentWindow) {
+                LiCompleteVideoFrameCtx(depacketizerCtx, handle, DR_NEED_IDR);
+                return kCVReturnSuccess;
+            }
+        }
+
         uint64_t decodeStart = LiGetMillis();
-        int ret = DrSubmitDecodeUnit(du);
+        // Submit to the renderer that polled this unit, even across reconnects.
+        int ret = [self submitDecodeUnit:du streamGeneration:streamGeneration];
         LiCompleteVideoFrameCtx(depacketizerCtx, handle, ret);
 
         if (ret == DR_OK) {
             uint64_t renderSampleNowMs = LiGetMillis();
-            self->_activeWndVideoStats.decodedFrames++;
-            self->_activeWndVideoStats.totalDecodeTime += LiGetMillis() - decodeStart;
-            if (self->_activeRendererMode != MLActiveVideoRendererModeEnhanced) {
-                [self recordRenderedFrameSampleAtTimeMs:renderSampleNowMs
-                                          enqueueTimeMs:enqueueTimeMs];
+            os_unfair_lock_lock(&self->_statsLock);
+            if (streamGeneration != self->_streamGeneration) {
+                os_unfair_lock_unlock(&self->_statsLock);
+                break;
             }
-
+            self->_activeWndVideoStats.decodedFrames++;
+            self->_activeWndVideoStats.totalDecodeTime += renderSampleNowMs - decodeStart;
+            os_unfair_lock_unlock(&self->_statsLock);
             if (depacketizerCtx->connectionContext != NULL) {
                 PML_INPUT_STREAM_CONTEXT inputCtx = &depacketizerCtx->connectionContext->inputContext;
                 if (LiIsScrollTraceDiagnosticsEnabledCtx(inputCtx) &&
@@ -6444,7 +6646,7 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
                             horizontal ? @"H" : @"V",
                             (int)amount,
                             highRes ? 1 : 0,
-                            du->frameNumber,
+                            frameNumber,
                             startAgeMs,
                             localAgeMs,
                             sendAgeMs,
@@ -6455,12 +6657,15 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
             }
         }
 
-        VideoStats snapshotStats = self->_activeWndVideoStats;
-        snapshotStats.jitterMs = self->_jitterMsEstimate;
-        snapshotStats.renderedFpsOnePercentLow = MLComputeRenderedOnePercentLowFps(self->_renderIntervalSamples,
-                                                                                   self->_renderIntervalSampleCount);
-        snapshotStats.lastUpdatedTimestamp = LiGetMillis();
-        self->_videoStats = snapshotStats;
+        os_unfair_lock_lock(&self->_statsLock);
+        if (streamGeneration != self->_streamGeneration) {
+            os_unfair_lock_unlock(&self->_statsLock);
+            break;
+        }
+        self->_videoStats = self->_activeWndVideoStats;
+        self->_videoStats.jitterMs = self->_jitterMsEstimate;
+        self->_videoStats.lastUpdatedTimestamp = LiGetMillis();
+        os_unfair_lock_unlock(&self->_statsLock);
 
         int pendingFrames = LiGetPendingVideoFramesCtx(depacketizerCtx);
         if (pendingFrames <= desiredPendingFrames) {
@@ -6480,7 +6685,11 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
     }
 
     BOOL shouldRetryEnhancedFrame = NO;
+    uint64_t presentationGeneration;
     @synchronized(self) {
+        if (streamGeneration != self->_streamGeneration || self->_compatibilityPending ||
+            displayLink != self->_displayLink) return kCVReturnSuccess;
+        presentationGeneration = self->_actualPresentationState.generation;
         [self expireInterpolationStagingIfNeeded];
         // Both halves can fail submission under GPU/drawable pressure. Retry on
         // the next refresh even when no new decode arrives; never queue a backlog.
@@ -6489,7 +6698,7 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
             self->_pendingInterpolatedForSourceSequence, self->_pendingInterpolatedPresented);
     }
     if (shouldRetryEnhancedFrame) {
-        [self requestEnhancedDraw];
+        [self requestEnhancedDrawForGeneration:presentationGeneration];
     }
 
     return kCVReturnSuccess;
@@ -6501,14 +6710,24 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
            enqueueTimeUs:(uint64_t)enqueueTimeUs
              interpolated:(BOOL)interpolated
 {
-    // The pacer signals that this frame should be displayed now.
-    // Forward to the existing render path.
-    [self recordRenderedFrameSampleAtTimeMs:LiGetMillis()
-                              enqueueTimeMs:enqueueTimeUs / 1000];
-    _activeWndVideoStats.renderedFrames++;
+    uint64_t nowUs = LiGetMillis() * 1000;
+    os_unfair_lock_lock(&_statsLock);
+    if (enqueueTimeUs && nowUs >= enqueueTimeUs) {
+        _activeWndVideoStats.totalPacerTime += nowUs - enqueueTimeUs;
+    }
     if (interpolated) {
         _activeWndVideoStats.interpolatedFrames++;
+    } else {
+        [self recordRenderedFrameSampleAtTimeMs:nowUs / 1000 enqueueTimeMs:enqueueTimeUs / 1000];
     }
+    os_unfair_lock_unlock(&_statsLock);
+}
+
+- (void)pacerDidDropFrame
+{
+    os_unfair_lock_lock(&_statsLock);
+    _activeWndVideoStats.pacerDroppedFrames++;
+    os_unfair_lock_unlock(&_statsLock);
 }
 
 - (void)pacerCleanupRenderContext
@@ -6518,49 +6737,33 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
 
 - (void)stop
 {
-    if (_displayLink != NULL) {
-        CVDisplayLinkStop(_displayLink);
-        CVDisplayLinkSetOutputCallback(_displayLink, NULL, NULL);
-        CVDisplayLinkRelease(_displayLink);
-        _displayLink = NULL;
-    }
-
-    [self clearCurrentFrame];
-    // the pointer moves under the lock the draw path snapshots it with, and the release happens
-    // after the lock, so a mid-flight frame keeps the cache alive until its own textures are gone.
+    uint64_t generation = [self retireVideoStream];
     CVMetalTextureCacheRef retiredCache = NULL;
     @synchronized(self) {
+        if (generation != _streamGeneration) return;
         retiredCache = _textureCache;
         _textureCache = NULL;
-    }
-    if (retiredCache) {
-        // CVMetalTextureCacheRef is a CFTypeRef; use CFRelease since the
-        // dedicated CVMetalTextureCacheRelease is not declared in this SDK.
-        CFRelease(retiredCache);
-    }
-    [self teardownDecompressionSession];
-    [self teardownFormatDescription];
-    [self teardownEnhancementProcessor];
-    [self teardownFrameInterpolationProcessor];
-    [self teardownHDRPresentationResources];
-    [self->_pacer stop];
-    [self teardownNativePresentationResources];
-    _intermediateTexture = nil;
-    _metalDrawScheduled = NO;
-    _lastLoggedDrawableWidth = 0;
-    _lastLoggedDrawableHeight = 0;
-    _rendererStartTimeMs = 0;
-    _enhancedStartupPacingUntilMs = 0;
-    _enhancedStartupPresentedFrameCount = 0;
-    _didLogEnhancedStartupPacing = NO;
-    @synchronized(self) {
+        [self teardownEnhancementProcessor];
+        [self teardownFrameInterpolationProcessor];
+        [self teardownHDRPresentationResources];
+        [self->_pacer stop];
+        [self teardownNativePresentationResources];
+        _intermediateTexture = nil;
+        _lastLoggedDrawableWidth = 0;
+        _lastLoggedDrawableHeight = 0;
+        _rendererStartTimeMs = 0;
+        _enhancedStartupPacingUntilMs = 0;
+        _enhancedStartupPresentedFrameCount = 0;
+        _didLogEnhancedStartupPacing = NO;
         _metalInflightSemaphore = nil;
         _metalInflightLimit = 0;
+        _lastDrawableUnavailableLogMs = 0;
+        _drawableUnavailableCount = 0;
+        _lastInflightBackpressureLogMs = 0;
+        _inflightBackpressureCount = 0;
     }
-    _lastDrawableUnavailableLogMs = 0;
-    _drawableUnavailableCount = 0;
-    _lastInflightBackpressureLogMs = 0;
-    _inflightBackpressureCount = 0;
+    // A draw holds its own cache reference until both textures have gone.
+    if (retiredCache) CFRelease(retiredCache);
 }
 
 - (void)dealloc
@@ -6611,7 +6814,7 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
     return data;
 }
 
-- (CMVideoFormatDescriptionRef)createAV1FormatDescriptionForIDRFrame:(NSData *)frameData
+- (CMVideoFormatDescriptionRef)createAV1FormatDescriptionForIDRFrame:(NSData *)frameData CF_RETURNS_RETAINED
 {
     NSMutableDictionary *extensions = [[NSMutableDictionary alloc] init];
 
@@ -6619,7 +6822,7 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
     int err = ff_cbs_init(&cbsCtx, AV_CODEC_ID_AV1, NULL);
     if (err < 0) {
         Log(LOG_E, @"ff_cbs_init() failed: %d", err);
-        return nil;
+        return NULL;
     }
 
     AVPacket avPacket = {};
@@ -6630,8 +6833,9 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
     err = ff_cbs_read_packet(cbsCtx, &cbsFrag, &avPacket);
     if (err < 0) {
         Log(LOG_E, @"ff_cbs_read_packet() failed: %d", err);
+        ff_cbs_fragment_free(&cbsFrag);
         ff_cbs_close(&cbsCtx);
-        return nil;
+        return NULL;
     }
 
 #define SET_CFSTR_EXTENSION(key, value) extensions[(__bridge NSString*)key] = (__bridge NSString*)(value)
@@ -6646,7 +6850,7 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
         Log(LOG_E, @"AV1 sequence header not found in IDR frame");
         ff_cbs_fragment_free(&cbsFrag);
         ff_cbs_close(&cbsCtx);
-        return nil;
+        return NULL;
     }
 
     switch (seqHeader->color_config.color_primaries) {
@@ -6751,6 +6955,7 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
                                                      &av1FormatDesc);
     if (status != noErr) {
         Log(LOG_E, @"Failed to create AV1 format description: %d", (int)status);
+        if (av1FormatDesc) CFRelease(av1FormatDesc);
         av1FormatDesc = NULL;
     }
 
@@ -6762,30 +6967,31 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
     return av1FormatDesc;
 }
 
-- (void)updateBufferForRange:(CMBlockBufferRef)frameBuffer dataBlock:(CMBlockBufferRef)dataBuffer offset:(int)offset length:(int)nalLength
+static int MLAnnexBPrefixLength(const uint8_t *data, int length)
+{
+    if (!data || length < NALU_START_PREFIX_SIZE || data[0] || data[1]) return 0;
+    if (data[2] == 1) return NALU_START_PREFIX_SIZE;
+    if (length >= FRAME_START_PREFIX_SIZE && data[2] == 0 && data[3] == 1) return FRAME_START_PREFIX_SIZE;
+    return 0;
+}
+
+- (BOOL)updateBufferForRange:(CMBlockBufferRef)frameBuffer dataBlock:(CMBlockBufferRef)dataBuffer offset:(int)offset length:(int)nalLength
 {
     OSStatus status;
     size_t oldOffset = CMBlockBufferGetDataLength(frameBuffer);
 
-    // M7 fix: detect the actual start-code length at this offset.
-    // H.264/H.265 AnnexB allows both 3-byte (00 00 01) and 4-byte (00 00 00 01)
-    // start codes. The previous code always used NALU_START_PREFIX_SIZE (3),
-    // which left a stray 0x00 at the start of the NALU payload for 4-byte
-    // start codes, corrupting the length prefix fed to VideoToolbox.
-    int startCodeSize = NALU_START_PREFIX_SIZE; // 3
-    if (nalLength >= FRAME_START_PREFIX_SIZE) {
-        size_t bytesAvailable = 0;
-        const uint8_t *directPtr = NULL;
-        OSStatus peekStatus = CMBlockBufferGetDataPointer(dataBuffer, offset, &bytesAvailable, NULL, (char **)&directPtr);
-        if (peekStatus == noErr && directPtr != NULL && bytesAvailable >= FRAME_START_PREFIX_SIZE &&
-            directPtr[0] == 0 && directPtr[1] == 0 && directPtr[2] == 0 && directPtr[3] == 1) {
-            startCodeSize = FRAME_START_PREFIX_SIZE; // 4
-        }
-    }
+    // createPictureSample supplies a single contiguous memory block.
+    size_t available = 0;
+    char *bytes = NULL;
+    if (offset < 0 || nalLength <= NALU_START_PREFIX_SIZE ||
+        CMBlockBufferGetDataPointer(dataBuffer, offset, &available, NULL, &bytes) != noErr ||
+        !bytes || available < (size_t)nalLength) return NO;
+    const int startCodeSize = MLAnnexBPrefixLength((const uint8_t *)bytes, nalLength);
+    if (!startCodeSize) return NO;
     const int dataLength = nalLength - startCodeSize;
-    if (dataLength < 0) {
+    if (dataLength <= 0) {
         Log(LOG_E, @"updateBufferForRange: invalid nalLength=%d startCodeSize=%d", nalLength, startCodeSize);
-        return;
+        return NO;
     }
 
     // Append a 4 byte buffer to the frame block for the length prefix
@@ -6795,7 +7001,7 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
                                             NAL_LENGTH_PREFIX_SIZE, 0);
     if (status != noErr) {
         Log(LOG_E, @"CMBlockBufferAppendMemoryBlock failed: %d", (int)status);
-        return;
+        return NO;
     }
 
     // Write the length prefix to the new buffer
@@ -6805,74 +7011,265 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
                                            oldOffset, NAL_LENGTH_PREFIX_SIZE);
     if (status != noErr) {
         Log(LOG_E, @"CMBlockBufferReplaceDataBytes failed: %d", (int)status);
-        return;
+        return NO;
     }
 
     // Attach the data buffer to the frame buffer by reference
     status = CMBlockBufferAppendBufferReference(frameBuffer, dataBuffer, offset + startCodeSize, dataLength, 0);
     if (status != noErr) {
         Log(LOG_E, @"CMBlockBufferAppendBufferReference failed: %d", (int)status);
-        return;
+        return NO;
     }
+    return YES;
 }
 
-- (int)submitDecodeUnit:(void *)du_void {
-    PDECODE_UNIT decodeUnit = (PDECODE_UNIT)du_void;
+- (int)submitDecodeUnit:(void *)unit
+{
+    uint64_t generation;
+    @synchronized(self) { generation = _streamGeneration; }
+    return [self submitDecodeUnit:unit streamGeneration:generation];
+}
+
+- (int)submitDecodeUnit:(void *)unit streamGeneration:(uint64_t)streamGeneration
+{
+    PDECODE_UNIT du = unit;
+    if (!du || du->fullLength <= 0) return DR_NEED_IDR;
+    // fullLength includes the borrowed parameter sets. Validate the whole
+    // chain before publishing even its first parameter or allocating a picture.
+    int remaining = du->fullLength, pictureLength = 0;
+    for (PLENTRY entry = du->bufferList; entry; entry = entry->next) {
+        if (!entry->data || entry->length <= 0 || entry->length > remaining) return DR_NEED_IDR;
+        remaining -= entry->length;
+        if (entry->bufferType == BUFFER_TYPE_PICDATA) pictureLength += entry->length;
+    }
+    if (remaining || !pictureLength) return DR_NEED_IDR;
+    unsigned char *data = malloc(pictureLength);
+    if (!data) return DR_NEED_IDR;
+
     int offset = 0;
-    int ret;
-
-    // Fallback to standard malloc to avoid potential pool/locking issues
-    if (decodeUnit->fullLength <= 0) {
-        return DR_NEED_IDR;
-    }
-    unsigned char* data = (unsigned char*) malloc(decodeUnit->fullLength);
-    if (data == NULL) {
-        return DR_NEED_IDR;
-    }
-
-    PLENTRY entry = decodeUnit->bufferList;
-    while (entry != NULL) {
-        if (entry->bufferType != BUFFER_TYPE_PICDATA) {
-            ret = [self submitDecodeBuffer:(unsigned char*)entry->data
-                                    length:entry->length
-                                bufferType:entry->bufferType
-                                 frameType:decodeUnit->frameType
-                                       pts:decodeUnit->presentationTimeMs
-                               frameNumber:decodeUnit->frameNumber
-                            enqueueTimeMs:decodeUnit->enqueueTimeMs];
-            if (ret != DR_OK) {
+    for (PLENTRY entry = du->bufferList; entry; entry = entry->next) {
+        if (entry->bufferType == BUFFER_TYPE_PICDATA) {
+            memcpy(data + offset, entry->data, entry->length);
+            offset += entry->length;
+        } else {
+            // The parameter sets belong to the depacketizer until completion.
+            int result = [self submitDecodeBuffer:(unsigned char *)entry->data length:entry->length
+                                       bufferType:entry->bufferType frameType:du->frameType
+                                              pts:du->presentationTimeMs frameNumber:du->frameNumber
+                                    enqueueTimeMs:du->enqueueTimeMs streamGeneration:streamGeneration];
+            if (result != DR_OK) {
                 free(data);
-                return ret;
+                return result;
             }
         }
-        else {
-            memcpy(&data[offset], entry->data, entry->length);
-            offset += entry->length;
-        }
-
-        entry = entry->next;
     }
-
-    // Standard submission - renderer takes ownership and will free()
-    return [self submitDecodeBuffer:data
-                             length:offset
-                         bufferType:BUFFER_TYPE_PICDATA
-                          frameType:decodeUnit->frameType
-                                pts:decodeUnit->presentationTimeMs
-                        frameNumber:decodeUnit->frameNumber
-                     enqueueTimeMs:decodeUnit->enqueueTimeMs];
+    return [self submitDecodeBuffer:data length:offset bufferType:BUFFER_TYPE_PICDATA
+                          frameType:du->frameType pts:du->presentationTimeMs frameNumber:du->frameNumber
+                      enqueueTimeMs:du->enqueueTimeMs streamGeneration:streamGeneration];
 }
 
-// Legacy entry point
-- (int)submitDecodeBuffer:(unsigned char *)data length:(int)length bufferType:(int)bufferType frameType:(int)frameType pts:(unsigned int)pts {
-    return [self submitDecodeBuffer:data
-                             length:length
-                         bufferType:bufferType
-                          frameType:frameType
-                                pts:pts
-                        frameNumber:0
-                     enqueueTimeMs:0
-                        blockSource:NULL];
+- (int)submitDecodeBuffer:(unsigned char *)data length:(int)length bufferType:(int)bufferType frameType:(int)frameType pts:(unsigned int)pts
+{
+    uint64_t generation;
+    @synchronized(self) { generation = _streamGeneration; }
+    return [self submitDecodeBuffer:data length:length bufferType:bufferType frameType:frameType
+                                pts:pts frameNumber:0 enqueueTimeMs:0 streamGeneration:generation];
+}
+
+// The pull renderer has one input producer. Build from local parameter sets,
+// then publish the description and its decoder together if still current.
+- (int)prepareVideoFormat:(unsigned char *)data length:(int)length bufferType:(int)type
+         streamGeneration:(uint64_t)generation
+{
+    __attribute__((objc_precise_lifetime)) NSData *sps = nil, *pps = nil, *vps = nil;
+    int codec;
+    MLActiveVideoRendererMode mode;
+    BOOL hdr, needsDecoder;
+    MLDecodeFrameContext context;
+    VTDecompressionSessionRef retired;
+    CMVideoFormatDescriptionRef previous;
+    @synchronized(self) {
+        if (!_acceptingFrames || generation != _streamGeneration || _compatibilityPending) return DR_NEED_IDR;
+        codec = videoFormat;
+        if (type != BUFFER_TYPE_PICDATA) {
+            int prefix = MLAnnexBPrefixLength(data, length);
+            if ((codec & VIDEO_FORMAT_MASK_AV1) || !prefix || length <= prefix) return DR_NEED_IDR;
+            NSData *parameter = [NSData dataWithBytes:data + prefix length:length - prefix];
+            switch (type) {
+                case BUFFER_TYPE_VPS:
+                    vpsData = parameter;
+                    waitingForVps = false;
+                    waitingForSps = true;
+                    break;
+                case BUFFER_TYPE_SPS:
+                    spsData = parameter;
+                    waitingForSps = false;
+                    waitingForPps = true;
+                    break;
+                case BUFFER_TYPE_PPS:
+                    ppsData = parameter;
+                    waitingForPps = false;
+                    break;
+                default:
+                    return DR_NEED_IDR;
+            }
+            if (![self readyForPictureData]) return DR_OK;
+            sps = spsData;
+            pps = ppsData;
+            vps = vpsData;
+        } else if (!(codec & VIDEO_FORMAT_MASK_AV1)) {
+            return DR_NEED_IDR;
+        }
+        mode = _activeRendererMode;
+        needsDecoder = [self usesDecompressionSession];
+        hdr = _enableHdr;
+        retired = [self detachDecoder];
+        previous = formatDesc;
+        formatDesc = NULL;
+        context = (MLDecodeFrameContext){ .streamGeneration = generation, .decoderGeneration = _decoderGeneration,
+            .presentationGeneration = _actualPresentationState.generation };
+    }
+    MLRetireDecoder(retired);
+    if (previous) CFRelease(previous);
+
+    CMVideoFormatDescriptionRef description = NULL;
+    OSStatus status = noErr;
+    if (codec & VIDEO_FORMAT_MASK_AV1) {
+        NSData *frame = [NSData dataWithBytesNoCopy:data length:length freeWhenDone:NO];
+        description = [self createAV1FormatDescriptionForIDRFrame:frame];
+    } else if (codec & VIDEO_FORMAT_MASK_H264) {
+        const uint8_t *sets[] = { sps.bytes, pps.bytes };
+        const size_t sizes[] = { sps.length, pps.length };
+        status = CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault, 2, sets, sizes,
+                                                                     NAL_LENGTH_PREFIX_SIZE, &description);
+    } else if (@available(iOS 11.0, macOS 10.14, *)) {
+        const uint8_t *sets[] = { vps.bytes, sps.bytes, pps.bytes };
+        const size_t sizes[] = { vps.length, sps.length, pps.length };
+        status = CMVideoFormatDescriptionCreateFromHEVCParameterSets(kCFAllocatorDefault, 3, sets, sizes,
+                                                                     NAL_LENGTH_PREFIX_SIZE, NULL, &description);
+    }
+    if (status != noErr || !description) {
+        if (description) CFRelease(description);
+        Log(LOG_E, @"[video] Invalid format description for codec %d (status=%d)", codec, (int)status);
+        return DR_NEED_IDR;
+    }
+    VTDecompressionSessionRef session = needsDecoder
+        ? [self createDecompressionSessionForDescription:description codec:codec mode:mode hdr:hdr] : NULL;
+    @synchronized(self) {
+        if ([self isCurrentDecode:&context] && !_compatibilityPending) {
+            // Only a valid description with a failed VT creation can fall back
+            // on the first compressed picture. An obsolete creation never can.
+            formatDesc = description;
+            _decompressionSession = session;
+            return DR_OK;
+        }
+    }
+    MLRetireDecoder(session);
+    CFRelease(description);
+    return DR_NEED_IDR;
+}
+
+// All picture bytes come from malloc. Transfer them once to CoreMedia on
+// success. No borrowed SPS/PPS/VPS buffer takes this path.
+- (CMSampleBufferRef)createPictureSample:(unsigned char *)data length:(int)length
+                                   codec:(int)codec description:(CMVideoFormatDescriptionRef)description
+                               frameRate:(int)rate frameType:(int)frameType pts:(unsigned int)pts CF_RETURNS_RETAINED
+{
+    CMBlockBufferRef dataBlock = NULL, frameBlock = NULL;
+    CMSampleBufferRef sample = NULL;
+    OSStatus status = CMBlockBufferCreateWithMemoryBlock(NULL, data, length, kCFAllocatorDefault, NULL,
+                                                        0, length, 0, &dataBlock);
+    if (status != noErr) {
+        free(data);
+        return NULL;
+    }
+    status = CMBlockBufferCreateEmpty(NULL, 0, 0, &frameBlock);
+    if (status != noErr) {
+        CFRelease(dataBlock);
+        return NULL;
+    }
+    BOOL ready = YES;
+    if (codec & (VIDEO_FORMAT_MASK_H264 | VIDEO_FORMAT_MASK_H265)) {
+        int last = -1;
+        for (int i = 0; i <= length - NALU_START_PREFIX_SIZE; i++) {
+            if (data[i] || data[i + 1] || data[i + 2] != 1) continue;
+            int start = i > 0 && data[i - 1] == 0 ? i - 1 : i;
+            if (last == -1) {
+                // Annex B permits leading zero bytes, never an arbitrary payload.
+                for (int j = 0; j < start; j++) if (data[j]) ready = NO;
+                if (!ready) break;
+            }
+            if (last != -1 && ![self updateBufferForRange:frameBlock dataBlock:dataBlock offset:last length:start - last]) {
+                ready = NO;
+                break;
+            }
+            last = start;
+            i += NALU_START_PREFIX_SIZE - 1;
+        }
+        ready = ready && last >= 0 && [self updateBufferForRange:frameBlock dataBlock:dataBlock offset:last length:length - last];
+    } else {
+        ready = CMBlockBufferAppendBufferReference(frameBlock, dataBlock, 0, length, 0) == noErr;
+    }
+    if (ready) {
+        CMSampleTimingInfo timing = {
+            .duration = rate > 0 ? CMTimeMake(1, rate) : kCMTimeInvalid,
+            .presentationTimeStamp = CMTimeMake(pts, 1000),
+            .decodeTimeStamp = kCMTimeInvalid,
+        };
+        status = CMSampleBufferCreate(kCFAllocatorDefault, frameBlock, true, NULL, NULL, description,
+                                      1, 1, &timing, 0, NULL, &sample);
+    }
+    CFRelease(frameBlock);
+    CFRelease(dataBlock);
+    if (!ready || status != noErr || !sample) {
+        if (sample) CFRelease(sample);
+        return NULL;
+    }
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, YES);
+    if (!attachments || !CFArrayGetCount(attachments)) {
+        CFRelease(sample);
+        return NULL;
+    }
+    CFMutableDictionaryRef dict = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
+    CFBooleanRef delta = frameType == FRAME_TYPE_PFRAME ? kCFBooleanTrue : kCFBooleanFalse;
+    CFDictionarySetValue(dict, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
+    CFDictionarySetValue(dict, kCMSampleAttachmentKey_IsDependedOnByOthers, kCFBooleanTrue);
+    CFDictionarySetValue(dict, kCMSampleAttachmentKey_NotSync, delta);
+    CFDictionarySetValue(dict, kCMSampleAttachmentKey_DependsOnOthers, delta);
+    return sample;
+}
+
+- (BOOL)submitCompressedSample:(CMSampleBufferRef)sampleBuffer frameContext:(MLDecodeFrameContext)frameContext
+{
+    VTDecompressionSessionRef session;
+    @synchronized(self) {
+        if (![self isCurrentDecode:&frameContext] || _compatibilityPending) return NO;
+        if (_activeRendererMode == MLActiveVideoRendererModeCompatibility) {
+            return [self enqueueDisplaySample:sampleBuffer enqueueTimeMs:frameContext.enqueueTimeMs];
+        }
+        if (![self usesDecompressionSession]) return NO;
+        session = _decompressionSession ? (VTDecompressionSessionRef)CFRetain(_decompressionSession) : NULL;
+    }
+    BOOL accepted = NO;
+    if (session) {
+        VTDecodeFrameFlags flags = kVTDecodeFrame_EnableAsynchronousDecompression | kVTDecodeFrame_1xRealTimePlayback;
+        VTDecodeInfoFlags infoFlags = 0;
+        __weak typeof(self) weakRenderer = self;
+        // VT owns the block and its by-value context even for delayed or multiple outputs.
+        OSStatus status = VTDecompressionSessionDecodeFrameWithOutputHandler(session, sampleBuffer, flags, &infoFlags,
+            ^(OSStatus result, VTDecodeInfoFlags info, CVImageBufferRef image, CMTime pts, CMTime duration) {
+                if (result == noErr && image && !(info & kVTDecodeInfo_FrameDropped)) {
+                    [weakRenderer handleDecompressionOutput:image presentationTimeStamp:pts
+                                                   duration:duration frameContext:&frameContext];
+                }
+            });
+        CFRelease(session);
+        accepted = status == noErr;
+        if (!accepted) {
+            Log(LOG_W, @"VT decode failed: %d infoFlags=0x%x", (int)status, (unsigned int)infoFlags);
+        }
+    }
+    return accepted || [self scheduleCompatibilityForSample:sampleBuffer context:frameContext];
 }
 
 - (int)submitDecodeBuffer:(unsigned char *)data
@@ -6882,300 +7279,68 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
                       pts:(unsigned int)pts
               frameNumber:(uint32_t)frameNumber
             enqueueTimeMs:(uint64_t)enqueueTimeMs
+         streamGeneration:(uint64_t)streamGeneration
 {
-    return [self submitDecodeBuffer:data
-                             length:length
-                         bufferType:bufferType
-                          frameType:frameType
-                                pts:pts
-                        frameNumber:frameNumber
-                     enqueueTimeMs:enqueueTimeMs
-                        blockSource:NULL];
-}
-
-// This function must free data for bufferType == BUFFER_TYPE_PICDATA (if blockSource is NULL)
-- (int)submitDecodeBuffer:(unsigned char *)data
-                   length:(int)length
-               bufferType:(int)bufferType
-                frameType:(int)frameType
-                      pts:(unsigned int)pts
-              frameNumber:(uint32_t)frameNumber
-           enqueueTimeMs:(uint64_t)enqueueTimeMs
-              blockSource:(CMBlockBufferCustomBlockSource *)blockSource
-{
-    OSStatus status;
-
     if (bufferType != BUFFER_TYPE_PICDATA) {
-        if (bufferType == BUFFER_TYPE_VPS) {
-            Log(LOG_D, @"Got VPS");
-            vpsData = [NSData dataWithBytes:&data[FRAME_START_PREFIX_SIZE] length:length - FRAME_START_PREFIX_SIZE];
-            waitingForVps = false;
-
-            // We got a new VPS so wait for a new SPS to match it
-            waitingForSps = true;
-        }
-        else if (bufferType == BUFFER_TYPE_SPS) {
-            Log(LOG_D, @"Got SPS");
-            spsData = [NSData dataWithBytes:&data[FRAME_START_PREFIX_SIZE] length:length - FRAME_START_PREFIX_SIZE];
-            waitingForSps = false;
-
-            // We got a new SPS so wait for a new PPS to match it
-            waitingForPps = true;
-        } else if (bufferType == BUFFER_TYPE_PPS) {
-            Log(LOG_D, @"Got PPS");
-            ppsData = [NSData dataWithBytes:&data[FRAME_START_PREFIX_SIZE] length:length - FRAME_START_PREFIX_SIZE];
-            waitingForPps = false;
-        }
-
-        // See if we've got all the parameter sets we need for our video format
-        if ([self readyForPictureData]) {
-
-            if (formatDesc != NULL) {
-                CFRelease(formatDesc);
-                formatDesc = nil;
-            }
-
-            if (videoFormat & VIDEO_FORMAT_MASK_H264) {
-                const uint8_t* const parameterSetPointers[] = { [spsData bytes], [ppsData bytes] };
-                const size_t parameterSetSizes[] = { [spsData length], [ppsData length] };
-
-                Log(LOG_D, @"Constructing new H264 format description");
-                status = CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault,
-                                                                             2, /* count of parameter sets */
-                                                                             parameterSetPointers,
-                                                                             parameterSetSizes,
-                                                                             NAL_LENGTH_PREFIX_SIZE,
-                                                                             &formatDesc);
-                if (status != noErr) {
-                    Log(LOG_E, @"Failed to create H264 format description: %d", (int)status);
-                    formatDesc = NULL;
-                }
-            }
-            else {
-                const uint8_t* const parameterSetPointers[] = { [vpsData bytes], [spsData bytes], [ppsData bytes] };
-                const size_t parameterSetSizes[] = { [vpsData length], [spsData length], [ppsData length] };
-
-                Log(LOG_I, @"Constructing new HEVC format description");
-
-                if (@available(iOS 11.0, macOS 10.14, *)) {
-                    status = CMVideoFormatDescriptionCreateFromHEVCParameterSets(kCFAllocatorDefault,
-                                                                                 3, /* count of parameter sets */
-                                                                                 parameterSetPointers,
-                                                                                 parameterSetSizes,
-                                                                                 NAL_LENGTH_PREFIX_SIZE,
-                                                                                 nil,
-                                                                                 &formatDesc);
-                } else {
-                    // This means Moonlight-common-c decided to give us an HEVC stream
-                    // even though we said we couldn't support it. All we can do is abort().
-                    abort();
-                }
-
-                if (status != noErr) {
-                    Log(LOG_E, @"Failed to create HEVC format description: %d", (int)status);
-                    formatDesc = NULL;
-                }
-            }
-
-            if ([self usesDecompressionSession]) {
-                if (![self createDecompressionSession]) {
-                    [self fallbackToCompatibilityRenderer];
-                }
-            }
-        }
-
-        // Data is NOT to be freed here. It's a direct usage of the caller's buffer.
-
-        // No frame data to submit for these NALUs
-        return DR_OK;
+        return data ? [self prepareVideoFormat:data length:length bufferType:bufferType streamGeneration:streamGeneration]
+                    : DR_NEED_IDR;
     }
-
-    if ((videoFormat & VIDEO_FORMAT_MASK_AV1) && frameType != FRAME_TYPE_PFRAME) {
-        if (formatDesc != NULL) {
-            CFRelease(formatDesc);
-            formatDesc = nil;
-        }
-
-        NSData *fullFrameData = [NSData dataWithBytesNoCopy:data length:length freeWhenDone:NO];
-        Log(LOG_I, @"Constructing new AV1 format description");
-        formatDesc = [self createAV1FormatDescriptionForIDRFrame:fullFrameData];
-
-        if ([self usesDecompressionSession] && formatDesc != NULL) {
-            if (![self createDecompressionSession]) {
-                [self fallbackToCompatibilityRenderer];
-            }
-        }
-    }
-
-    if (formatDesc == NULL) {
-        // Can't decode if we haven't gotten our parameter sets yet
-        free(data);
-        return DR_NEED_IDR;
-    }
-
-    // Check for previous decoder errors before doing anything
-    if (displayLayer && displayLayer.status == AVQueuedSampleBufferRenderingStatusFailed) {
-        Log(LOG_E, @"Display layer rendering failed: %@", displayLayer.error);
-
-        // H5 fix: dispatch_sync(main_queue) from the decode thread can deadlock
-        // if the main thread is blocked (e.g. fullscreen toggle, modal sheet,
-        // or beginStopStreamIfNeededWithReason's own dispatch_sync(main)).
-        // Switch to dispatch_async and move the free/return into the block so
-        // we don't continue using `data` after handing it off.
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self reinitializeDisplayLayer];
-        });
-
-        // Request an IDR frame to initialize the new decoder
-        free(data);
-        return DR_NEED_IDR;
-    }
-
-    // Now we're decoding actual frame data here
-    CMBlockBufferRef frameBlockBuffer;
-    CMBlockBufferRef dataBlockBuffer;
-
-    if (blockSource != NULL) {
-        status = CMBlockBufferCreateWithMemoryBlock(NULL, data, length, kCFAllocatorNull, blockSource, 0, length, 0, &dataBlockBuffer);
-    } else {
-        // Legacy path: uses kCFAllocatorDefault which calls free()
-        status = CMBlockBufferCreateWithMemoryBlock(NULL, data, length, kCFAllocatorDefault, NULL, 0, length, 0, &dataBlockBuffer);
-    }
-
-    if (status != noErr) {
-        Log(LOG_E, @"CMBlockBufferCreateWithMemoryBlock failed: %d", (int)status);
-        if (blockSource != NULL) {
-            blockSource->FreeBlock(NULL, data, length);
-        } else {
+    int codec, rate;
+    @synchronized(self) {
+        if (!data || length <= 0 || !_acceptingFrames || streamGeneration != _streamGeneration || _compatibilityPending) {
             free(data);
-        }
-        return DR_NEED_IDR;
-    }
-
-    // From now on, CMBlockBuffer owns the data pointer and will free it when it's dereferenced
-
-    status = CMBlockBufferCreateEmpty(NULL, 0, 0, &frameBlockBuffer);
-    if (status != noErr) {
-        Log(LOG_E, @"CMBlockBufferCreateEmpty failed: %d", (int)status);
-        CFRelease(dataBlockBuffer);
-        return DR_NEED_IDR;
-    }
-
-    if (videoFormat & (VIDEO_FORMAT_MASK_H264 | VIDEO_FORMAT_MASK_H265)) {
-        int lastOffset = -1;
-        for (int i = 0; i < length - FRAME_START_PREFIX_SIZE; i++) {
-            // Search for a NALU
-            if (data[i] == 0 && data[i+1] == 0 && data[i+2] == 1) {
-                // It's the start of a new NALU
-                if (lastOffset != -1) {
-                    // We've seen a start before this so enqueue that NALU
-                    [self updateBufferForRange:frameBlockBuffer dataBlock:dataBlockBuffer offset:lastOffset length:i - lastOffset];
-                }
-
-                lastOffset = i;
-            }
-        }
-
-        if (lastOffset != -1) {
-            // Enqueue the remaining data
-            [self updateBufferForRange:frameBlockBuffer dataBlock:dataBlockBuffer offset:lastOffset length:length - lastOffset];
-        }
-    } else {
-        status = CMBlockBufferAppendBufferReference(frameBlockBuffer, dataBlockBuffer, 0, length, 0);
-        if (status != noErr) {
-            Log(LOG_E, @"CMBlockBufferAppendBufferReference failed: %d", (int)status);
-            CFRelease(dataBlockBuffer);
-            CFRelease(frameBlockBuffer);
             return DR_NEED_IDR;
         }
+        codec = videoFormat;
+        rate = self.frameRate;
     }
-
-    // From now on, CMBlockBuffer owns the data pointer and will free it when it's dereferenced
-
-    CMSampleBufferRef sampleBuffer;
-
-    CMSampleTimingInfo sampleTiming = {
-        .duration = self.frameRate > 0 ? CMTimeMake(1, self.frameRate) : kCMTimeInvalid,
-        .presentationTimeStamp = CMTimeMake(pts, 1000),
-        .decodeTimeStamp = kCMTimeInvalid,
-    };
-
-    status = CMSampleBufferCreate(kCFAllocatorDefault,
-                                  frameBlockBuffer,
-                                  true, NULL,
-                                  NULL, formatDesc, 1, 1,
-                                  &sampleTiming, 0, NULL,
-                                  &sampleBuffer);
-    if (status != noErr) {
-        Log(LOG_E, @"CMSampleBufferCreate failed: %d", (int)status);
-        CFRelease(dataBlockBuffer);
-        CFRelease(frameBlockBuffer);
+    if ((codec & VIDEO_FORMAT_MASK_AV1) && frameType != FRAME_TYPE_PFRAME &&
+        [self prepareVideoFormat:data length:length bufferType:bufferType streamGeneration:streamGeneration] != DR_OK) {
+        free(data);
         return DR_NEED_IDR;
     }
-
-//    TODO: Make P3 color work
-//    CVBufferRemoveAttachment(frame, kCVImageBufferCGColorSpaceKey);
-//    CVBufferSetAttachment(frame, kCVImageBufferCGColorSpaceKey, CGColorSpaceCreateWithName([NSScreen.mainScreen canRepresentDisplayGamut:NSDisplayGamutP3] ? kCGColorSpaceDisplayP3 : kCGColorSpaceSRGB), kCVAttachmentMode_ShouldPropagate);
-
-    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, YES);
-    CFMutableDictionaryRef dict = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
-
-    CFDictionarySetValue(dict, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
-    CFDictionarySetValue(dict, kCMSampleAttachmentKey_IsDependedOnByOthers, kCFBooleanTrue);
-
-    if (frameType == FRAME_TYPE_PFRAME) {
-        // P-frame
-        CFDictionarySetValue(dict, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
-        CFDictionarySetValue(dict, kCMSampleAttachmentKey_DependsOnOthers, kCFBooleanTrue);
-    } else {
-        // I-frame
-        CFDictionarySetValue(dict, kCMSampleAttachmentKey_NotSync, kCFBooleanFalse);
-        CFDictionarySetValue(dict, kCMSampleAttachmentKey_DependsOnOthers, kCFBooleanFalse);
-    }
-
-    // Enqueue the next frame
-    if ([self usesDecompressionSession]) {
-        if (_decompressionSession) {
-            VTDecodeFrameFlags decodeFlags = kVTDecodeFrame_EnableAsynchronousDecompression |
-                                             kVTDecodeFrame_1xRealTimePlayback;
-            VTDecodeInfoFlags infoFlags = 0;
-            MLDecodeFrameContext *frameContext = NULL;
-            if (_activeRendererMode == MLActiveVideoRendererModeEnhanced) {
-                frameContext = malloc(sizeof(*frameContext));
-                if (frameContext != NULL) {
-                    frameContext->enqueueTimeMs = enqueueTimeMs;
-                    frameContext->frameNumber = frameNumber;
-                }
-            }
-            status = VTDecompressionSessionDecodeFrame(_decompressionSession,
-                                                       sampleBuffer,
-                                                       decodeFlags,
-                                                       frameContext,
-                                                       &infoFlags);
-            if (status != noErr) {
-                if (frameContext != NULL) {
-                    free(frameContext);
-                }
-                Log(LOG_W, @"VTDecompressionSessionDecodeFrame failed: %d infoFlags=0x%x. Falling back to Compatibility.",
-                    (int)status,
-                    (unsigned int)infoFlags);
-                [self fallbackToCompatibilityRenderer];
-                [displayLayer enqueueSampleBuffer:sampleBuffer];
-            }
-        } else {
-            [self fallbackToCompatibilityRenderer];
-            [displayLayer enqueueSampleBuffer:sampleBuffer];
+    MLDecodeFrameContext context;
+    CMVideoFormatDescriptionRef description;
+    @synchronized(self) {
+        if (streamGeneration != _streamGeneration || _compatibilityPending || !formatDesc || ![self readyForPictureData]) {
+            free(data);
+            return DR_NEED_IDR;
         }
-    } else {
-        [displayLayer enqueueSampleBuffer:sampleBuffer];
+        context = (MLDecodeFrameContext){ .streamGeneration = streamGeneration, .decoderGeneration = _decoderGeneration,
+            .presentationGeneration = _actualPresentationState.generation,
+            .enqueueTimeMs = enqueueTimeMs, .frameNumber = frameNumber, .syncFrame = frameType == FRAME_TYPE_IDR };
+        if (displayLayer && displayLayer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+            AVSampleBufferDisplayLayer *failedLayer = displayLayer;
+            Log(LOG_E, @"Display layer rendering failed: %@", failedLayer.error);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @synchronized(self) {
+                    if ([self isCurrentDecode:&context] && !self->_compatibilityPending && failedLayer == self->displayLayer &&
+                        failedLayer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+                        [self reinitializeDisplayLayer];
+                    }
+                }
+            });
+            free(data);
+            return DR_NEED_IDR;
+        }
+        description = (CMVideoFormatDescriptionRef)CFRetain(formatDesc);
     }
-
-    // Dereference the buffers
-    CFRelease(dataBlockBuffer);
-    CFRelease(frameBlockBuffer);
-    CFRelease(sampleBuffer);
-
-    return DR_OK;
+    CMSampleBufferRef sample = [self createPictureSample:data length:length codec:codec description:description
+                                              frameRate:rate frameType:frameType pts:pts];
+    CFRelease(description);
+    if (!sample) {
+        @synchronized(self) {
+            if ([self isCurrentDecode:&context]) {
+                os_unfair_lock_lock(&_statsLock);
+                _submitProgress.sampleFailures++;
+                os_unfair_lock_unlock(&_statsLock);
+            }
+        }
+        return DR_NEED_IDR;
+    }
+    BOOL accepted = [self submitCompressedSample:sample frameContext:context];
+    CFRelease(sample);
+    return accepted ? DR_OK : DR_NEED_IDR;
 }
 
 @end

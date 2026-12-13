@@ -67,6 +67,7 @@ static NSString *MLVideoEnhancementEngineName(MLActiveVideoEnhancementEngine e) 
 @end
 @interface Probe : NSObject {
 @public
+    struct { uint64_t generation; } _actualPresentationState;
     id _frameProcessor, _frameProcessorConfiguration;
     CVPixelBufferPoolRef _frameProcessorOutputPool;
     MLActiveVideoEnhancementEngine _frameProcessorEngine, _enhancementWarmupEngine;
@@ -92,7 +93,7 @@ static NSString *MLVideoEnhancementEngineName(MLActiveVideoEnhancementEngine e) 
 @property(nonatomic) int frameRate;
 @property(atomic) NSUInteger draws;
 - (BOOL)prepareFrameProcessorForEngine:(MLActiveVideoEnhancementEngine)e sourceWidth:(NSUInteger)w sourceHeight:(NSUInteger)h scaleFactor:(float)s warmupPending:(BOOL *)p;
-- (void)requestEnhancedDraw;
+- (void)requestEnhancedDrawForGeneration:(uint64_t)generation;
 - (void)publishVideoEnhancementRuntimeStatusSummary:(NSString *)s detail:(NSString *)d;
 - (void)releasePreviousEnhancedFrames;
 - (void)teardownEnhancementProcessor;
@@ -100,12 +101,12 @@ static NSString *MLVideoEnhancementEngineName(MLActiveVideoEnhancementEngine e) 
 @end
 @implementation Probe
 - (BOOL)prepareFrameProcessorForEngine:(MLActiveVideoEnhancementEngine)e sourceWidth:(NSUInteger)w sourceHeight:(NSUInteger)h scaleFactor:(float)s warmupPending:(BOOL *)p {return _frameProcessor!=nil;}
-- (void)requestEnhancedDraw {self.draws+=1;}
+- (void)requestEnhancedDrawForGeneration:(uint64_t)generation { assert(generation==11); self.draws+=1; }
 - (void)publishVideoEnhancementRuntimeStatusSummary:(NSString *)s detail:(NSString *)d {}
 @@METHODS@@
 @end
 static Probe *freshProbe(void) {
-    Probe *r=[Probe new];r.frameRate=90;r->_lastDisplayRefreshRate=180;
+    Probe *r=[Probe new];r->_actualPresentationState.generation=11;r.frameRate=90;r->_lastDisplayRefreshRate=180;
     r->_vtEnhancementQueue=dispatch_queue_create("test.enhancement",DISPATCH_QUEUE_SERIAL);
     r->_frameProcessor=[VTFrameProcessor new];r->_currentFrameSequence=7;
     NSDictionary *attrs=@{(id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_32BGRA),

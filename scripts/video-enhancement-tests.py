@@ -505,8 +505,11 @@ def main():
           "reader can see a finished request it has not yet learned to refuse")
 
     # setupWithVideoFormat is where a new stream, size or setting arrives.
-    setup = method_body(src, "- (void)setupWithVideoFormat:")
-    check("_frameInterpolationNoSlotWidth = 0" in setup,
+    setup = method_body(src, "- (BOOL)setupWithVideoFormat:")
+    configure = method_body(src, "- (void)applyStreamConfiguration:")
+    check("[self applyStreamConfiguration:streamConfig upscalingMode:upscalingMode]" in setup and
+          "_frameInterpolationNoSlotWidth = 0" in configure and
+          "_frameInterpolationNoSlotHeight = 0" in configure,
           "a new stream config re-opens the interpolation question")
 
     # The runtime failure path tears the processor down every frame it fails.

@@ -41,16 +41,16 @@ CONN_M = "Limelight/Stream/Connection.m"
 ARM_ANCHOR = """    // P1 audio triage: a fresh session starts silent-unknown; the first sample
     // flips the flag, the 30s check below names a host that never sends any.
     conn->_audioEverReceivedTraffic = NO;
-    conn->_audioTrafficArmedTime = (uint64_t)dispatch_time(DISPATCH_TIME_NOW, 0);"""
+    conn->_audioTrafficArmedTime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);"""
 
 FLIP_ANCHOR = """    if (isRealTraffic) {
         if (!conn->_audioEverReceivedTraffic) {
             conn->_audioEverReceivedTraffic = YES;
-            uint64_t elapsedNs = (uint64_t)dispatch_time(DISPATCH_TIME_NOW, 0) - conn->_audioTrafficArmedTime;
+            uint64_t elapsedNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - conn->_audioTrafficArmedTime;
             if (elapsedNs >= 30ull * NSEC_PER_SEC) {"""
 
 HINT_ANCHOR = """        if (copiedFrames == 0 && !_audioEverReceivedTraffic) {
-            uint64_t elapsedNs = (uint64_t)dispatch_time(DISPATCH_TIME_NOW, 0) - _audioTrafficArmedTime;
+            uint64_t elapsedNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - _audioTrafficArmedTime;
             if (elapsedNs >= 30ull * NSEC_PER_SEC && (_audioUnderrunCount % 800) == 1) {"""
 
 failures = []
@@ -68,7 +68,7 @@ def run_self_test():
     cases = [
         (
             CONN_M,
-            "    conn->_audioEverReceivedTraffic = NO;\n    conn->_audioTrafficArmedTime = (uint64_t)dispatch_time(DISPATCH_TIME_NOW, 0);",
+            "    conn->_audioEverReceivedTraffic = NO;\n    conn->_audioTrafficArmedTime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);",
             "    /* MUTATION PLANTED: ArInit no longer arms the silence clock */",
             "ArInit stopped arming the silence clock, so the 30s threshold never runs",
         ),
@@ -124,7 +124,7 @@ def main():
           "Connection.m imports mach/mach_time.h for NSEC_PER_SEC")
 
     # Both state members are declared in the audio state block.
-    check("BOOL _audioEverReceivedTraffic;" in conn_m,
+    check("_Atomic BOOL _audioEverReceivedTraffic;" in conn_m,
           "Connection.m declares the _audioEverReceivedTraffic latch")
     check("uint64_t _audioTrafficArmedTime;" in conn_m,
           "Connection.m declares the _audioTrafficArmedTime silence clock")
@@ -140,6 +140,11 @@ def main():
     # The underrun path names the host side, gated on copied==0 + no traffic.
     check(HINT_ANCHOR in conn_m,
           "underrun path names the host audio device after 30s of silence, throttled")
+
+    check("conn->_audioLastTrafficTime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);" in conn_m and
+          "uint64_t sinceNs = lastNs && nowNs >= lastNs ? nowNs - lastNs : 0;" in conn_m and
+          "if (sinceNs >= 15ull * NSEC_PER_SEC && (_audioUnderrunCount % 800) == 1)" in conn_m,
+          "after real traffic, the stopped-stream hint uses elapsed nanoseconds at 15s")
 
     # The hint copy keeps the triage wording stable for log greps.
     check("check the host " in conn_m and "audio output device or mute" in conn_m,

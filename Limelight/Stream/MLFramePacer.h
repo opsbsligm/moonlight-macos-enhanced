@@ -10,7 +10,6 @@
 
 #import <Foundation/Foundation.h>
 #import <CoreVideo/CoreVideo.h>
-#import "VideoDecoderRenderer.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -46,6 +45,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)pacerRenderFrame:(CVPixelBufferRef)pixelBuffer
              enqueueTimeUs:(uint64_t)enqueueTimeUs
                interpolated:(BOOL)interpolated;
+- (void)pacerDidDropFrame;
 - (void)pacerCleanupRenderContext;
 @end
 
@@ -68,8 +68,7 @@ NS_ASSUME_NONNULL_BEGIN
 ///   [pacer renderOnMainThread];
 @interface MLFramePacer : NSObject
 
-- (instancetype)initWithDelegate:(id<MLFramePacerDelegate>)delegate
-                      videoStats:(VideoStats *)videoStats NS_DESIGNATED_INITIALIZER;
+- (instancetype)initWithDelegate:(id<MLFramePacerDelegate>)delegate NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 
 /// Configure the pacer. Must be called before submitPixelBuffer.

@@ -104,6 +104,20 @@ static inline uint64_t MLEnhancementAdaptiveBudgetMs(uint64_t emaCallMs,
     return measured > frameBudget ? measured : frameBudget;
 }
 
+// Compare against the last accepted budget. Subtract in descending order so
+// a one-millisecond change in either direction cannot wrap an unsigned delta.
+static inline uint64_t MLEnhancementStableBudgetMs(uint64_t current, uint64_t candidate) {
+    uint64_t delta = candidate > current ? candidate - current : current - candidate;
+    return delta > 2 ? candidate : current;
+}
+
+// A completed VT task can lose its source before the main thread redraws.
+// Give the next source a chance to submit before waiting for VT again.
+static inline bool MLEnhancementNeedsSourceProgress(uint64_t waitingSequence,
+                                                    uint64_t sequence, bool midpoint) {
+    return !midpoint && waitingSequence != 0 && sequence != 0 && waitingSequence != sequence;
+}
+
 // Cooldown probe: a paused engine re-tests one frame after a growing backoff.
 // Without this the breaker is permanent for the whole session, so a temporary
 // thermal/scaled-frame stall (for example 4x super-resolution while hot) can

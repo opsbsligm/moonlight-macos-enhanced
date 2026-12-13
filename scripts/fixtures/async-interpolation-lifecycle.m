@@ -64,6 +64,8 @@ static NSString *MLVideoFrameInterpolationEngineName(MLActiveVideoFrameInterpola
 @end
 @interface Probe : NSObject {
 @public
+    struct { uint64_t generation; } _actualPresentationState;
+    uint64_t _requestedGeneration;
     dispatch_queue_t _vtInterpolationQueue;
     NSUInteger _interpolationProcessGeneration, _frameInterpolationWarmupGeneration;
     uint32_t _interpolationOverloadStrikes;
@@ -95,7 +97,7 @@ static NSString *MLVideoFrameInterpolationEngineName(MLActiveVideoFrameInterpola
 - (BOOL)shouldUseFrameInterpolationForDisplayRefreshRate:(double)r report:(MLVideoFrameInterpolationReport *)report reason:(NSString **)reason;
 - (BOOL)prepareFrameInterpolationProcessorForSourceFrame:(CVImageBufferRef)f report:(MLVideoFrameInterpolationReport *)report;
 - (void)logActiveFrameInterpolationEngine:(MLActiveVideoFrameInterpolationEngine)e report:(MLVideoFrameInterpolationReport)r reason:(NSString *)reason;
-- (void)requestEnhancedDraw;
+- (void)requestEnhancedDrawForGeneration:(uint64_t)generation;
 - (void)teardownFrameInterpolationProcessor;
 @end
 @implementation Probe
@@ -105,13 +107,13 @@ static NSString *MLVideoFrameInterpolationEngineName(MLActiveVideoFrameInterpola
 - (void)publishVideoFrameInterpolationRuntimeStatusSummary:(NSString *)s detail:(NSString *)d {}
 - (NSString *)runtimeDetailKeyForFrameInterpolationReport:(MLVideoFrameInterpolationReport)r { return @"test"; }
 - (void)publishVideoCadenceRuntimeReadoutStopped {}
-- (void)requestEnhancedDraw { dispatch_semaphore_signal(self.finished); }
+- (void)requestEnhancedDrawForGeneration:(uint64_t)generation { _requestedGeneration=generation; dispatch_semaphore_signal(self.finished); }
 @@METHODS@@
 @end
 static void waitFor(dispatch_semaphore_t s) { assert(dispatch_semaphore_wait(s,dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC))==0); }
 static Probe *freshProbe(BOOL blocked) {
     atomic_store(&testClock,100);
-    Probe *r=[Probe new];r.frameRate=90;r.finished=dispatch_semaphore_create(0);
+    Probe *r=[Probe new];r->_actualPresentationState.generation=11;r.frameRate=90;r.finished=dispatch_semaphore_create(0);
     r->_vtInterpolationQueue=dispatch_queue_create("test.fi",DISPATCH_QUEUE_SERIAL);
     VTFrameProcessor *processor=[VTFrameProcessor new];processor.blockProcessing=blocked;r->_frameInterpolationProcessor=processor;
     NSDictionary *attrs=@{(id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_32BGRA),(id)kCVPixelBufferWidthKey:@8,(id)kCVPixelBufferHeightKey:@8};
@@ -170,7 +172,13 @@ int main(void) { @autoreleasepool {
     // Stop retires behind processing; same sequence on a new generation cannot publish.
     r=freshProbe(YES);p=r->_frameInterpolationProcessor;assert(stage(r));waitFor(p.entered);
     [r teardownFrameInterpolationProcessor];assert(r->_interpolationProcessInFlight && !p.ended);
-    r->_currentFrameSequence=7;dispatch_semaphore_signal(p.releaseWork);waitFor(r.finished);
+    @synchronized(r) {
+        r->_actualPresentationState.generation++;
+        r->_currentFrameSequence=7;
+        r->_interpolationStagingSequence=7;
+    }
+    dispatch_semaphore_signal(p.releaseWork);waitFor(r.finished);
+    assert(r->_requestedGeneration==11 && r->_interpolationStagingSequence==7);
     dispatch_sync(r->_vtInterpolationQueue,^{});assert(p.ended && !p.endedDuringProcess && !r->_pendingInterpolatedFrame);dispose(r);
     // New decode replaces source while old task runs; stale result never attaches to it.
     r=freshProbe(YES);p=r->_frameInterpolationProcessor;assert(stage(r));waitFor(p.entered);
