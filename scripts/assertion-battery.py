@@ -878,7 +878,7 @@ LOST_ROUND_HEADER = ("### Round 33: a fast flick lost most of its scroll before 
                      "the host saw it\n")
 
 
-RETRY_FLAGS = "         --retry 5 --retry-all-errors --retry-connrefused \\\n"
+DOWNLOAD_ATTEMPTS = "  for attempt in 1 2 3; do\n"
 
 
 TRUNCATE_A_FRAME = ("            short moveX = HIDDrainRelativeDelta(&emulationResidualX,\n"
@@ -1063,8 +1063,8 @@ def give_up_on_one_connection(text):
     same flags written by hand across a growing list of dependencies is not a rule,
     so the battery has to notice the moment the rule stops being true in the file.
     """
-    once(text, RETRY_FLAGS, "the retry flags on the only download path")
-    return text.replace(RETRY_FLAGS, "", 1)
+    once(text, DOWNLOAD_ATTEMPTS, "the bounded attempts on the only download path")
+    return text.replace(DOWNLOAD_ATTEMPTS, "  for attempt in 1; do\n", 1)
 
 
 def lose_a_round_header(text):

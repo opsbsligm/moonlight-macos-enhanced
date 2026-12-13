@@ -14,19 +14,6 @@
     CALayer *_plateShadowLayer;
     CALayer *_plateLayer;
     CALayer *_plateInnerLayer;
-    NSRect _compactHitRect;
-}
-
-// Wave C: the idle tab's thickness, clamped to the published 10-20pt range. The
-// stored idleThicknessPoints may be zero (nothing written) or out of range; the
-// shipped 14pt is the fallback, so a fresh install draws the exact tab it drew
-// before this setting existed.
-- (CGFloat)effectiveIdleThickness {
-    CGFloat value = self.idleThicknessPoints;
-    if (value <= 0) return MLEdgeMenuHandleIdleThickness;
-    if (value < MLEdgeMenuHandleIdleThicknessMinPoints) return MLEdgeMenuHandleIdleThicknessMinPoints;
-    if (value > MLEdgeMenuHandleIdleThicknessMaxPoints) return MLEdgeMenuHandleIdleThicknessMaxPoints;
-    return value;
 }
 
 - (instancetype)initWithFrame:(NSRect)frameRect {
@@ -79,13 +66,8 @@
 - (NSView *)hitTest:(NSPoint)point {
     NSPoint localPoint = [self convertPoint:point fromView:self.superview];
     if (self.hidden) return nil;
-    // The collapsed tab is a strip, not a 56pt switch. Anything outside the drawn
-    // strip plus its own hit slop has to return nil so the panel below — the stream —
-    // keeps the click; a collapsed dock must never be able to swallow a game click
-    // in an area the player was never shown.
     if (self.compactAppearance) {
-        if (NSIsEmptyRect(_compactHitRect)) return nil;
-        return NSPointInRect(localPoint, _compactHitRect) ? self : nil;
+        return NSPointInRect(localPoint, self.bounds) ? self : nil;
     }
     CGFloat radius = MIN(self.bounds.size.width, self.bounds.size.height) * 0.33;
     NSBezierPath *hitPath = [NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:radius yRadius:radius];
@@ -100,6 +82,9 @@
 
 - (void)setCompactAppearance:(BOOL)compactAppearance {
     if (_compactAppearance == compactAppearance) return;
+    // A release belongs to the control that received the press.
+    _pressActive = NO;
+    _dragStarted = NO;
     _compactAppearance = compactAppearance;
     [self setNeedsLayout:YES];
     [self updateVisualStyle];
@@ -121,10 +106,6 @@
 
 - (void)layout {
     [super layout];
-
-    // Recomputed every pass: the strip moves with the dock edge and with arming, and
-    // the hit-test has to follow the drawing rather than the panel that carries it.
-    _compactHitRect = NSZeroRect;
 
     CGFloat cornerRadius = MIN(self.bounds.size.width, self.bounds.size.height) * 0.33;
     self.layer.cornerRadius = cornerRadius;
@@ -152,35 +133,28 @@
                                      iconSize);
         return;
     }
-    // Compact: remember the strip that was just laid out, widened only by the
-    // tab's own slop, as the one region allowed to take a click.
-
-    // The compact tab. Only the strip between the docked screen edge and
-    // MLEdgeMenuButtonVisiblePeek is on screen at all, so every measurement below
-    // starts at that edge and grows inwards, and the rectangle the view controller
-    // hits-tests (edgeMenuVisibleHandleRectInBounds:) describes the same strip.
     BOOL armed = self.armedAppearance;
-    CGFloat thickness = armed ? MLEdgeMenuHandleArmedThickness : [self effectiveIdleThickness];
-    CGFloat shortest = MIN(NSWidth(self.bounds), NSHeight(self.bounds));
-    CGFloat along = MIN(MLEdgeMenuHandleLength, shortest - 8.0);
-    // A docked left or right edge runs along y, a top or bottom edge along x. The
-    // panel is square, so the wrong axis still centres the tab here and would only
-    // show up as a handle that sits off the dock on some other placement.
-    CGFloat alongCross = (self.dockEdge == MLFreeMouseExitEdgeLeft || self.dockEdge == MLFreeMouseExitEdgeRight)
-        ? (NSHeight(self.bounds) - along) / 2.0
-        : (NSWidth(self.bounds) - along) / 2.0;
+    BOOL verticalDock = self.dockEdge == MLFreeMouseExitEdgeLeft || self.dockEdge == MLFreeMouseExitEdgeRight;
+    CGFloat depth = verticalDock ? NSWidth(self.bounds) : NSHeight(self.bounds);
+    CGFloat outerGap = MIN(MLEdgeMenuHandleOuterGap, depth);
+    CGFloat thickness = MAX(0.0, depth - outerGap - MLEdgeMenuHandleHitSlop);
+    plateFrame = self.bounds;
     switch (self.dockEdge) {
         case MLFreeMouseExitEdgeLeft:
-            plateFrame = NSMakeRect(NSWidth(self.bounds) - MLEdgeMenuButtonVisiblePeek + 2.0, alongCross, thickness, along);
+            plateFrame.origin.x += outerGap;
+            plateFrame.size.width = thickness;
             break;
         case MLFreeMouseExitEdgeRight:
-            plateFrame = NSMakeRect(MLEdgeMenuButtonVisiblePeek - 2.0 - thickness, alongCross, thickness, along);
+            plateFrame.origin.x += depth - outerGap - thickness;
+            plateFrame.size.width = thickness;
             break;
         case MLFreeMouseExitEdgeTop:
-            plateFrame = NSMakeRect(alongCross, NSHeight(self.bounds) - MLEdgeMenuButtonVisiblePeek + 2.0, along, thickness);
+            plateFrame.origin.y += outerGap;
+            plateFrame.size.height = thickness;
             break;
         case MLFreeMouseExitEdgeBottom:
-            plateFrame = NSMakeRect(alongCross, 2.0, along, thickness);
+            plateFrame.origin.y += depth - outerGap - thickness;
+            plateFrame.size.height = thickness;
             break;
         default:
             break;
@@ -197,7 +171,6 @@
                                  NSMinY(plateFrame) + (NSHeight(plateFrame) - tabIcon) / 2.0,
                                  tabIcon,
                                  tabIcon);
-    _compactHitRect = NSInsetRect(plateFrame, -MLEdgeMenuHandleHitSlop, -MLEdgeMenuHandleHitSlop);
 }
 
 - (void)updateTrackingAreas {
@@ -287,15 +260,22 @@
     [super setHidden:hidden];
 }
 
+- (NSPoint)screenPointForMouseEvent:(NSEvent *)event {
+    NSWindow *window = event.window;
+    return window ? [window convertPointToScreen:event.locationInWindow] : event.locationInWindow;
+}
+
 - (void)mouseDown:(NSEvent *)event {
     _pressActive = YES;
-    _mouseDownPointOnScreen = [NSEvent mouseLocation];
+    _mouseDownPointOnScreen = [self screenPointForMouseEvent:event];
     _dragStarted = NO;
 }
 
 - (void)mouseDragged:(NSEvent *)event {
-    if (!_pressActive || self.hidden) return;
-    NSPoint screenPoint = [NSEvent mouseLocation];
+    // Only the expanded dock can move. Let mouseUp decide whether the
+    // pointer is still inside a compact tab after a little hand motion.
+    if (!_pressActive || self.hidden || self.compactAppearance) return;
+    NSPoint screenPoint = [self screenPointForMouseEvent:event];
     NSPoint translation = NSMakePoint(screenPoint.x - _mouseDownPointOnScreen.x,
                                       screenPoint.y - _mouseDownPointOnScreen.y);
     if (!_dragStarted) {
@@ -316,11 +296,11 @@
 - (void)mouseUp:(NSEvent *)event {
     if (!_pressActive || self.hidden) return;
     _pressActive = NO;
-    NSPoint screenPoint = [NSEvent mouseLocation];
-    NSPoint translation = NSMakePoint(screenPoint.x - _mouseDownPointOnScreen.x,
-                                      screenPoint.y - _mouseDownPointOnScreen.y);
     if (_dragStarted) {
         if (self.dragHandler) {
+            NSPoint screenPoint = [self screenPointForMouseEvent:event];
+            NSPoint translation = NSMakePoint(screenPoint.x - _mouseDownPointOnScreen.x,
+                                              screenPoint.y - _mouseDownPointOnScreen.y);
             self.dragHandler(NSGestureRecognizerStateEnded, translation);
         }
     } else if (self.activationHandler && NSPointInRect([self convertPoint:event.locationInWindow fromView:nil], self.bounds)) {

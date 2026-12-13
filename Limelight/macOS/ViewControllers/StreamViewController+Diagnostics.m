@@ -149,18 +149,39 @@ static NSString *MLVideoFormatName(int videoFormat) {
     state.pointerState = [pointerState copy];
 
     @try {
-        VideoStats stats = self.streamMan.connection.renderer.videoStats;
-        int videoFormat = self.streamMan.connection.renderer.videoFormat;
-        state.hasVideoStats = (stats.receivedFrames > 0 || stats.decodedFrames > 0 ||
-                               stats.renderedFrames > 0 || stats.receivedBytes > 0);
-        if (state.hasVideoStats) {
-            state.receivedFrames = stats.receivedFrames;
-            state.decodedFrames = stats.decodedFrames;
-            state.renderedFrames = stats.renderedFrames;
-            state.receivedBytes = stats.receivedBytes;
-            state.renderedFps = stats.renderedFps;
-            state.jitterMs = stats.jitterMs;
-            state.videoFormatName = MLVideoFormatName(videoFormat);
+        Connection *connection = self.streamMan.connection;
+        if (connection != nil) {
+            MLVideoRequest request = connection.videoRequest;
+            state.requestedVideoWidth = request.width;
+            state.requestedVideoHeight = request.height;
+            state.requestedVideoFps = request.fps;
+            state.requestedVideoBitrateKbps = request.bitrateKbps;
+        }
+        VideoDecoderRenderer *renderer = connection.renderer;
+        if (renderer != nil) {
+            VideoStats stats = renderer.completedVideoStats;
+            if (stats.lastUpdatedTimestamp == 0) {
+                // Startup counters are useful, but a partial window cannot establish a rate.
+                stats = renderer.videoStats;
+            } else {
+                uint64_t nowMs = LiGetMillis();
+                if (stats.measurementStartTimestamp > 0 && stats.lastUpdatedTimestamp > stats.measurementStartTimestamp &&
+                    nowMs >= stats.lastUpdatedTimestamp) {
+                    state.videoMeasurementWindowMs = stats.lastUpdatedTimestamp - stats.measurementStartTimestamp;
+                    state.videoMeasurementAgeMs = nowMs - stats.lastUpdatedTimestamp;
+                }
+            }
+            state.hasVideoStats = (stats.receivedFrames > 0 || stats.decodedFrames > 0 ||
+                                   stats.renderedFrames > 0 || stats.receivedBytes > 0);
+            if (state.hasVideoStats) {
+                state.receivedFrames = stats.receivedFrames;
+                state.decodedFrames = stats.decodedFrames;
+                state.renderedFrames = stats.renderedFrames;
+                state.receivedBytes = stats.receivedBytes;
+                state.jitterMs = stats.jitterMs;
+                state.videoFormatName = MLVideoFormatName(renderer.videoFormat);
+            }
+            state.actualPresentation = [renderer actualPresentationMetrics];
         }
     } @catch (NSException *exception) {
         // A renderer that cannot be reached leaves the counters absent. Zeroes here would

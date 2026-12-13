@@ -37,7 +37,12 @@ Packages/repositories/
 # Large binary frameworks (managed via download script or Git LFS)
 xcframeworks/
 Packages/OpenSSL.xcframework/
+Packages/.openssl-build.*/
+Packages/.openssl-install-lock/
 xcframeworks.zip
+/moonlight-native-frameworks.cdx.json
+/gl-dependency-scanning-report.json
+/gl-sbom-sbom-scanner.cdx.json
 
 # Local symlink to OpenSSL headers (build artifact, not source)
 libs/

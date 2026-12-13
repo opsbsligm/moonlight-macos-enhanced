@@ -549,6 +549,20 @@ static NSString *ReportFeatureString(NSDictionary<NSString *, NSString *> *value
                                        value.length > 0 ? value : @"unknown (not recorded)"];
 }
 
+// The legacy fps key measures render submissions, independently of drawable presentation.
+// A window can span several seconds when the source pauses.
+static BOOL ReportVideoWindowIsFresh(DiagnosticsFeatureState *state) {
+    return state.videoMeasurementWindowMs >= 1000 && state.videoMeasurementAgeMs <= 1500;
+}
+
+static NSString *ReportRenderedFps(DiagnosticsFeatureState *state) {
+    if (!ReportVideoWindowIsFresh(state)) {
+        return @"unavailable";
+    }
+    return [NSString stringWithFormat:@"%.1f",
+                     (double)state.renderedFrames * 1000.0 / state.videoMeasurementWindowMs];
+}
+
 + (DiagnosticsReportSection *)featureStateSectionWithState:(DiagnosticsFeatureState *)state {
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     [lines addObject:@"values below are what the running build uses, not what the "
@@ -579,9 +593,9 @@ static NSString *ReportFeatureString(NSDictionary<NSString *, NSString *> *value
     } else {
         [lines addObject:[NSString stringWithFormat:
                           @"video counters: received=%u decoded=%u rendered=%u "
-                          @"fps=%.1f jitter=%.1fms received=%.1fMiB format=%@",
+                          @"fps=%@ jitter=%.1fms received=%.1fMiB format=%@",
                           state.receivedFrames, state.decodedFrames, state.renderedFrames,
-                          state.renderedFps, state.jitterMs,
+                          ReportRenderedFps(state), state.jitterMs,
                           (double)state.receivedBytes / (1024.0 * 1024.0),
                           state.videoFormatName.length > 0 ? state.videoFormatName : @"unknown"]];
     }
@@ -711,6 +725,17 @@ static NSString *MachineParamState(DiagnosticsFeatureParam *param, double effect
                           ? ([pointerPath hasSuffix:@"(absolute)"] ? @"yes" : @"no")
                           : @"unknown"]];
 
+    if (state.requestedVideoWidth > 0 && state.requestedVideoHeight > 0) {
+        [lines addObject:[NSString stringWithFormat:@"ml.video.request.width_px=%d", state.requestedVideoWidth]];
+        [lines addObject:[NSString stringWithFormat:@"ml.video.request.height_px=%d", state.requestedVideoHeight]];
+    }
+    if (state.requestedVideoFps > 0) {
+        [lines addObject:[NSString stringWithFormat:@"ml.video.request.fps=%d", state.requestedVideoFps]];
+    }
+    if (state.requestedVideoBitrateKbps > 0) {
+        [lines addObject:[NSString stringWithFormat:@"ml.video.request.bitrate_kbps=%d", state.requestedVideoBitrateKbps]];
+    }
+
     if (!state.hasVideoStats) {
         [lines addObject:@"ml.video.present=no"];
     } else {
@@ -721,13 +746,51 @@ static NSString *MachineParamState(DiagnosticsFeatureParam *param, double effect
                           state.decodedFrames]];
         [lines addObject:[NSString stringWithFormat:@"ml.video.frames.rendered=%u",
                           state.renderedFrames]];
-        [lines addObject:[NSString stringWithFormat:@"ml.video.fps=%.1f", state.renderedFps]];
         [lines addObject:[NSString stringWithFormat:@"ml.video.jitter_ms=%.1f", state.jitterMs]];
         // Raw bytes rather than the MiB the prose block prints: a checker grading a bandwidth
         // claim must not have to reproduce a division that was only ever meant to be readable.
         [lines addObject:[NSString stringWithFormat:@"ml.video.bytes=%llu", state.receivedBytes]];
+        if (state.videoMeasurementWindowMs >= 1000) {
+            [lines addObject:[NSString stringWithFormat:@"ml.video.measurement_window_ms=%llu",
+                              state.videoMeasurementWindowMs]];
+            [lines addObject:[NSString stringWithFormat:@"ml.video.measurement_age_ms=%llu",
+                              state.videoMeasurementAgeMs]];
+            // Match the stream health observer's maximum age for a fresh window.
+            BOOL fresh = ReportVideoWindowIsFresh(state);
+            [lines addObject:[NSString stringWithFormat:@"ml.video.receive.fresh=%@", ReportYesNo(fresh)]];
+            if (fresh) {
+                [lines addObject:[@"ml.video.fps=" stringByAppendingString:ReportRenderedFps(state)]];
+                [lines addObject:[NSString stringWithFormat:@"ml.video.receive.fps=%.3f",
+                                  (double)state.receivedFrames * 1000.0 / state.videoMeasurementWindowMs]];
+                [lines addObject:[NSString stringWithFormat:@"ml.video.receive.payload_kbps=%.3f",
+                                  (double)state.receivedBytes * 8.0 / state.videoMeasurementWindowMs]];
+            }
+        }
         [lines addObject:[NSString stringWithFormat:@"ml.video.format=%@",
                           state.videoFormatName.length > 0 ? state.videoFormatName : @"unknown"]];
+    }
+
+    NSDictionary<NSString *, NSNumber *> *presentation = state.actualPresentation;
+    BOOL presentationAvailable = [presentation[@"available"] boolValue];
+    BOOL waitAvailable = presentationAvailable && [presentation[@"waitAvailable"] boolValue];
+    [lines addObject:[NSString stringWithFormat:@"ml.video.presentation.available=%@",
+                      ReportYesNo(presentationAvailable)]];
+    [lines addObject:[NSString stringWithFormat:@"ml.video.presentation.wait_available=%@",
+                      ReportYesNo(waitAvailable)]];
+    NSUInteger sampleCount = [presentation[@"samples"] unsignedIntegerValue];
+    if (sampleCount > 0) {
+        [lines addObject:[NSString stringWithFormat:@"ml.video.presentation.buffered_samples=%lu",
+                          (unsigned long)sampleCount]];
+    }
+    if (presentationAvailable) {
+        [lines addObject:[NSString stringWithFormat:@"ml.video.presentation.fps=%.3f",
+                          [presentation[@"fps"] doubleValue]]];
+        [lines addObject:[NSString stringWithFormat:@"ml.video.presentation.frame_interval_p95_ms=%.3f",
+                          [presentation[@"frameP95Ms"] doubleValue]]];
+    }
+    if (waitAvailable) {
+        [lines addObject:[NSString stringWithFormat:@"ml.video.presentation.submit_wait_p95_ms=%.3f",
+                          [presentation[@"waitP95Ms"] doubleValue]]];
     }
 
     if (!state.hasReconnectState) {

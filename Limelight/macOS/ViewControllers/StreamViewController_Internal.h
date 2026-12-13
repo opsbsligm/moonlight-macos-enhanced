@@ -101,11 +101,6 @@ static CGFloat const MLEdgeMenuButtonInsetY = 88.0;
 // click that opens the bar has to land on something the player was shown. At 8pt the
 // dock read as an absent seam, while the 56pt panel behind it opened on a click that
 // aimed at nothing - the "it fires on its own" complaint in both directions.
-static CGFloat const MLEdgeMenuButtonVisiblePeek = 34.0;
-// The tab is drawn thinner than the panel that carries it, so the dock reads as a tab
-// and not as a panel that happens to sit half off screen. Growing the drawing to the
-// panel's own width is all "armed" means: the handle answers the pointer that arrived
-// at the edge, and the click is still what opens the bar.
 static CGFloat const MLEdgeMenuHandleIdleThickness = 14.0;
 // Wave C: the 14pt idle tab is the shipped hand-feel. Thinning it below 10pt makes
 // the target harder to see and hit; thickening it past 20pt starts to read as a
@@ -114,6 +109,7 @@ static CGFloat const MLEdgeMenuHandleIdleThicknessMinPoints = 10.0;
 static CGFloat const MLEdgeMenuHandleIdleThicknessMaxPoints = 20.0;
 static CGFloat const MLEdgeMenuHandleArmedThickness = 30.0;
 static CGFloat const MLEdgeMenuHandleLength = 48.0;
+static CGFloat const MLEdgeMenuHandleOuterGap = 2.0;
 // A click may fall on the 2pt of air the tab floats on plus this much again, and no
 // further in. It used to be 6pt, which made the target 22pt deep and swallowed presses
 // meant for a HUD or a taskbar sitting on the seam: the bar opened because something was
@@ -416,9 +412,6 @@ static const NSTimeInterval MLStatsOverlayRefreshIntervalSec = 0.5;
 // never hands the pointer over and never opens anything.
 @property (nonatomic) BOOL armedAppearance;
 @property (nonatomic) MLFreeMouseExitEdge dockEdge;
-// Wave C: zero means "use the shipped 14pt idle tab"; the armed 30pt and the
-// 48pt length never move. The stream view controller pushes the clamped pref.
-@property (nonatomic) CGFloat idleThicknessPoints;
 @end
 
 @interface MLEdgeMenuPanel : NSPanel
@@ -877,7 +870,6 @@ static const NSTimeInterval MLStatsOverlayRefreshIntervalSec = 0.5;
 - (MLFreeMouseExitEdge)defaultEdgeMenuDockEdge;
 - (BOOL)edgeMenuDockEdgeUsesVerticalAxis;
 - (CGFloat)resolvedEdgeMenuCoordinateInRect:(NSRect)rect;
-- (NSRect)edgeMenuFrameInRect:(NSRect)rect expanded:(BOOL)expanded;
 - (void)resetEdgeMenuPlacementForNewStreamSession;
 - (void)hideEdgeMenuForInactiveSpaceIfNeeded;
 - (void)attachEdgeMenuPanelToWindowIfNeeded;
@@ -886,7 +878,6 @@ static const NSTimeInterval MLStatsOverlayRefreshIntervalSec = 0.5;
 - (NSRect)expandedFrameForEdgeMenuPanelInScreenRect:(NSRect)screenRect;
 - (NSRect)frameForCurrentEdgeMenuPanelStateInScreenRect:(NSRect)screenRect;
 - (BOOL)edgeMenuMatchesExitEdge:(MLFreeMouseExitEdge)exitEdge;
-- (NSRect)collapsedFrameForEdgeMenuButtonInBounds:(NSRect)bounds;
 - (NSRect)expandedFrameForEdgeMenuButtonInBounds:(NSRect)bounds;
 - (NSRect)edgeMenuInteractionRectInBounds:(NSRect)bounds;
 - (BOOL)isPointInsideEdgeMenuInteractionRect:(NSPoint)point;

@@ -54,14 +54,20 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSDictionary<NSString *, NSNumber *> *switches;
 /// The pointer path the running session settled on. Empty means nothing was recorded.
 @property (nonatomic, copy) NSDictionary<NSString *, NSString *> *pointerState;
+@property (nonatomic) int requestedVideoWidth;
+@property (nonatomic) int requestedVideoHeight;
+@property (nonatomic) int requestedVideoFps;
+@property (nonatomic) int requestedVideoBitrateKbps;
 @property (nonatomic) BOOL hasVideoStats;
 @property (nonatomic) uint32_t receivedFrames;
 @property (nonatomic) uint32_t decodedFrames;
 @property (nonatomic) uint32_t renderedFrames;
 @property (nonatomic) uint64_t receivedBytes;
-@property (nonatomic) float renderedFps;
+@property (nonatomic) uint64_t videoMeasurementWindowMs;
+@property (nonatomic) uint64_t videoMeasurementAgeMs;
 @property (nonatomic) float jitterMs;
 @property (nonatomic, copy, nullable) NSString *videoFormatName;
+@property (nonatomic, copy, nullable) NSDictionary<NSString *, NSNumber *> *actualPresentation;
 @property (nonatomic) BOOL hasReconnectState;
 @property (nonatomic) NSUInteger reconnectAttemptCount;
 @property (nonatomic) NSUInteger reconnectMaxAttempts;

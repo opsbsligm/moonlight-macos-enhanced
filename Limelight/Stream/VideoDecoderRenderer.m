@@ -204,6 +204,7 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
 typedef struct MLDecodeFrameContext MLDecodeFrameContext;
 
 @interface VideoDecoderRenderer () <MTKViewDelegate>
+@property (atomic, readwrite) VideoStats completedVideoStats;
 @property (nonatomic) int frameRate;
 @property (nonatomic, strong) MLBandwidthTracker *bandwidthTracker;
 - (void)resetVideoParameterSetState;
@@ -3152,6 +3153,7 @@ static CGDirectDisplayID getDisplayID(NSScreen* screen)
     memset(&_activeWndVideoStats, 0, sizeof(_activeWndVideoStats));
     _lastFrameNumber = 0;
     _videoStats = (VideoStats){0};
+    self.completedVideoStats = (VideoStats){0};
 
     _lastFrameReceiveTimeMs = 0;
     _lastFramePresentationTimeMs = 0;
@@ -6320,6 +6322,7 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
             VideoStats completedStats = self->_activeWndVideoStats;
             completedStats.lastUpdatedTimestamp = now;
             self->_videoStats = completedStats;
+            self.completedVideoStats = completedStats;
             Log(LOG_I, @"[video] Stream submit window source=%u submitted=%u interpolated=%u queueAvg=%.3fms decodeAvg=%.3fms pending=%d",
                 completedStats.receivedFrames, completedStats.renderedFrames, completedStats.interpolatedFrames,
                 completedStats.renderedFrames ? (double)completedStats.totalRenderTime / completedStats.renderedFrames : 0.0,

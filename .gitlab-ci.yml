@@ -12,7 +12,7 @@
 #              sweep can never starve the gates it protects
 #   mirror   — serialized GitHub mirror after all applicable gates
 #
-# The Docker-based GitLab security templates are not enabled on shell runners.
+# Docker-based security scanners use the dedicated security runner.
 # Signing/notarization needs Developer ID credentials and remains a separate gate.
 
 # Fetch the two pinned public dependencies of the integrated protocol library.
@@ -46,7 +46,7 @@ variables:
   XCODE_SCHEME: "Moonlight for macOS"
   CONFIGURATION: "Release"
   # Pinned by download-frameworks.sh; bump here to bust cache.
-  DEPS_VERSION: "3.6.0001"
+  DEPS_VERSION: "3.5.10"
 
 workflow:
   rules: &pipeline_rules
@@ -175,23 +175,30 @@ download-deps:
 
   stage: deps
   tags: [macos]
-  timeout: 15 minutes
+  timeout: 25 minutes
   dependencies: []
   cache:
     key:
       files:
         - scripts/download-frameworks.sh
+        - scripts/build-openssl-framework.sh
       prefix: "frameworks-${DEPS_VERSION}"
+    # The previous key has the same three media bundles. Its OpenSSL 3.6.0
+    # fails the version check and must be rebuilt before publishing artifacts.
+    fallback_keys:
+      - "frameworks-3.6.0001-508ddc8cb75e021aecc06e34e7bb88745e91de11"
     paths:
       - xcframeworks/
       - Packages/OpenSSL.xcframework/
     policy: pull-push
   script:
     - zsh scripts/download-frameworks.sh
+    - python3 scripts/ci/native-framework-sbom.py > moonlight-native-frameworks.cdx.json
   artifacts:
     paths:
       - xcframeworks/
       - Packages/OpenSSL.xcframework/
+      - moonlight-native-frameworks.cdx.json
     expire_in: 1 day
   rules: *pipeline_rules
 
@@ -230,6 +237,7 @@ build-app:
     # from the artifacts, so this run only rebuilds the two header symlinks and
     # verifies evp.h opens through both spellings.
     - zsh scripts/download-frameworks.sh
+    - python3 scripts/ci/native-framework-sbom.py --verify moonlight-native-frameworks.cdx.json
     - xcodebuild
         -project "$XCODE_PROJECT"
         -scheme "$XCODE_SCHEME"
@@ -251,6 +259,28 @@ build-app:
   rules: *pipeline_rules
 
 # --- Test --------------------------------------------------------------------
+native-dependency-scanning:
+  stage: test
+  tags: [安全扫描]
+  image:
+    name: registry.gitlab.com/security-products/experiments/sbom-scanner@sha256:6fb6e6465130b309f10957def477af198885a85cd8daff25ca67258866d00fd4
+    pull_policy: if-not-present
+  dependencies:
+    - download-deps
+  variables:
+    SBOM_SCANNER_SBOM: moonlight-native-frameworks.cdx.json
+  script:
+    - /analyzer run
+  artifacts:
+    paths:
+      - gl-dependency-scanning-report.json
+      - gl-sbom-sbom-scanner.cdx.json
+    reports:
+      dependency_scanning: gl-dependency-scanning-report.json
+      cyclonedx: gl-sbom-sbom-scanner.cdx.json
+    expire_in: 1 week
+  rules: *pipeline_rules
+
 test-app:
   before_script:
     - *fetch_submodules
@@ -342,6 +372,7 @@ audit:sources:
     # point per packet on GFE, and this is the only gate that can tell those two
     # send paths apart on the wire rather than in the text of the source.
     - python3 scripts/unicode-dense-packing-tests.py
+    - python3 scripts/edge-sensor-summon-tests.py
     - python3 scripts/edge-sensor-e1-clamp-tests.py --self-test
     # Wave AP: the allocation criterion for the encrypted control sender is held on
     # the wire, not in the source text -- 0 staging mallocs under the 256-byte

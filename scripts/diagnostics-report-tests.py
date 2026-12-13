@@ -795,7 +795,7 @@ int main(void) {
         tuned.receivedFrames = 1200;
         tuned.decodedFrames = 1198;
         tuned.renderedFrames = 1150;
-        tuned.renderedFps = 119.4f;
+        tuned.videoMeasurementWindowMs = 9632;
         tuned.jitterMs = 2.5f;
         tuned.receivedBytes = 32 * 1024 * 1024;
         tuned.videoFormatName = @"HEVC";
@@ -914,9 +914,112 @@ int main(void) {
               [machineText rangeOfString:@"ml.reconnect.present=no"].location != NSNotFound,
               "a report taken before anything ran says which blocks have nothing to read");
         check([machineText rangeOfString:@"ml.video.frames"].location == NSNotFound &&
+              ![machineText containsString:@"ml.video.measurement_window_ms="] &&
               [machineText rangeOfString:@"ml.reconnect.attempt="].location == NSNotFound,
               "an unmeasured counter is absent rather than zero -- a checker that read "
               "rendered=0 would report a host that sent nothing");
+        check([machineText containsString:@"ml.video.presentation.available=no\n"] &&
+              [machineText containsString:@"ml.video.presentation.wait_available=no\n"] &&
+              ![machineText containsString:@"ml.video.request."] &&
+              ![machineText containsString:@"ml.video.receive."] &&
+              ![machineText containsString:@"ml.video.presentation.buffered_samples="] &&
+              ![machineText containsString:@"ml.video.presentation.fps="] &&
+              ![machineText containsString:@"ml.video.presentation.frame_interval_p95_ms="] &&
+              ![machineText containsString:@"ml.video.presentation.submit_wait_p95_ms="],
+              "a report without presentation observations records only availability");
+
+        DiagnosticsFeatureState *presentationState = DiagnosticsFeatureState.new;
+        NSArray<NSString *> *(^presentationLines)(void) = ^{
+            return [DiagnosticsReportBuilder machineStateSectionWithState:presentationState snapshot:nil].lines;
+        };
+        presentationState.requestedVideoWidth = 1920;
+        presentationState.requestedVideoHeight = 1080;
+        presentationState.requestedVideoFps = 90;
+        presentationState.requestedVideoBitrateKbps = 40000;
+        NSArray<NSString *> *requestedVideo = presentationLines();
+        check([requestedVideo containsObject:@"ml.video.request.width_px=1920"] &&
+              [requestedVideo containsObject:@"ml.video.request.height_px=1080"] &&
+              [requestedVideo containsObject:@"ml.video.request.fps=90"] &&
+              [requestedVideo containsObject:@"ml.video.request.bitrate_kbps=40000"] &&
+              [requestedVideo containsObject:@"ml.video.present=no"] &&
+              [requestedVideo containsObject:@"ml.video.presentation.available=no"],
+              "a connection request is reportable before any frame arrives");
+        presentationState.actualPresentation = @{@"available": @NO, @"samples": @1,
+                                                 @"fps": @0, @"frameP95Ms": @0, @"waitP95Ms": @0};
+        NSString *partialPresentation = [presentationLines() componentsJoinedByString:@"\n"];
+        check([partialPresentation containsString:@"ml.video.presentation.available=no\n"] &&
+              [partialPresentation containsString:@"ml.video.presentation.buffered_samples=1\n"] &&
+              ![partialPresentation containsString:@"ml.video.presentation.fps="] &&
+              ![partialPresentation containsString:@"ml.video.presentation.frame_interval_p95_ms="] &&
+              ![partialPresentation containsString:@"ml.video.presentation.submit_wait_p95_ms="],
+              "a buffered sample is counted without manufacturing a presentation rate or delay");
+
+        NSMutableDictionary<NSString *, NSNumber *> *observation = [@{
+            @"available": @YES, @"samples": @64, @"fps": @59.95, @"frameP95Ms": @17.25,
+            @"waitAvailable": @NO, @"waitP95Ms": @0
+        } mutableCopy];
+        presentationState.actualPresentation = observation;
+        NSArray<NSString *> *observedPresentation = presentationLines();
+        check([observedPresentation containsObject:@"ml.video.presentation.available=yes"] &&
+              [observedPresentation containsObject:@"ml.video.presentation.buffered_samples=64"] &&
+              [observedPresentation containsObject:@"ml.video.presentation.fps=59.950"] &&
+              [observedPresentation containsObject:@"ml.video.presentation.frame_interval_p95_ms=17.250"] &&
+              [observedPresentation containsObject:@"ml.video.presentation.wait_available=no"] &&
+              ![[observedPresentation componentsJoinedByString:@"\n"]
+                  containsString:@"ml.video.presentation.submit_wait_p95_ms="],
+              "drawable FPS and interval P95 can be measured without a submission wait");
+
+        observation[@"waitAvailable"] = @YES;
+        observation[@"waitP95Ms"] = @2.125;
+        presentationState.actualPresentation = observation;
+        presentationState.hasVideoStats = YES;
+        presentationState.receivedFrames = 1;
+        presentationState.receivedBytes = 9000;
+        presentationState.videoMeasurementWindowMs = 1;
+        NSString *firstFrame = [presentationLines() componentsJoinedByString:@"\n"];
+        check([firstFrame containsString:@"ml.video.frames.received=1\n"] &&
+              ![firstFrame containsString:@"ml.video.fps="] &&
+              ![firstFrame containsString:@"ml.video.receive."] &&
+              ![firstFrame containsString:@"ml.video.measurement_window_ms="],
+              "one frame in the first millisecond cannot establish a receive rate");
+        presentationState.receivedFrames = 36;
+        presentationState.receivedBytes = 937500;
+        presentationState.videoMeasurementWindowMs = 1000;
+        presentationState.videoMeasurementAgeMs = 1500;
+        NSArray<NSString *> *timedPresentation = presentationLines();
+        check([timedPresentation containsObject:@"ml.video.request.fps=90"] &&
+              [timedPresentation containsObject:@"ml.video.request.bitrate_kbps=40000"] &&
+              [timedPresentation containsObject:@"ml.video.measurement_age_ms=1500"] &&
+              [timedPresentation containsObject:@"ml.video.receive.fresh=yes"] &&
+              [timedPresentation containsObject:@"ml.video.receive.fps=36.000"] &&
+              [timedPresentation containsObject:@"ml.video.receive.payload_kbps=7500.000"] &&
+              [timedPresentation containsObject:@"ml.video.presentation.fps=59.950"],
+              "a single report separates requested, received and actually presented rates");
+        check([timedPresentation containsObject:@"ml.video.presentation.wait_available=yes"] &&
+              [timedPresentation containsObject:@"ml.video.presentation.submit_wait_p95_ms=2.125"],
+              "a measured submit-to-present P95 has its own value");
+        presentationState.renderedFrames = 60;
+        presentationState.videoMeasurementWindowMs = 3000;
+        NSString *longWindow = [[DiagnosticsReportBuilder featureStateSectionWithState:presentationState]
+                                .lines componentsJoinedByString:@"\n"];
+        check([presentationLines() containsObject:@"ml.video.fps=20.0"] &&
+              [longWindow containsString:@"rendered=60 fps=20.0 "],
+              "render submissions use the elapsed duration in both report formats");
+        presentationState.videoMeasurementAgeMs = 1501;
+        NSString *staleReceive = [presentationLines() componentsJoinedByString:@"\n"];
+        check([staleReceive containsString:@"ml.video.receive.fresh=no\n"] &&
+              [staleReceive containsString:@"ml.video.frames.rendered=60\n"] &&
+              ![staleReceive containsString:@"ml.video.fps="] &&
+              [staleReceive containsString:@"ml.video.measurement_age_ms=1501\n"] &&
+              ![staleReceive containsString:@"ml.video.receive.fps="] &&
+              ![staleReceive containsString:@"ml.video.receive.payload_kbps="] &&
+              [staleReceive containsString:@"ml.video.presentation.fps=59.950\n"],
+              "stale receive rates expire independently of drawable presentation");
+        NSString *staleDetail = [[DiagnosticsReportBuilder featureStateSectionWithState:presentationState]
+                                 .lines componentsJoinedByString:@"\n"];
+        check([staleDetail containsString:@"rendered=60 fps=unavailable "],
+              "old render counts remain inspectable without implying a live rate");
+
         check([machineText rangeOfString:@"ml.switch.imeLocalComposition=unknown"]
                   .location != NSNotFound,
               "a switch this build never wrote stays unknown in the machine block too");
@@ -940,8 +1043,8 @@ int main(void) {
         shape.hasVideoStats = YES;
         shape.receivedFrames = 1200;
         shape.renderedFrames = 1150;
-        shape.renderedFps = 119.4f;
         shape.receivedBytes = 32 * 1024 * 1024;
+        shape.videoMeasurementWindowMs = 1150;
         shape.gitCommit = @"0123456789abcdef0123456789abcdef01234567";
         shape.appVersion = @"1.6.0";
         shape.buildNumber = @"2050";
@@ -974,7 +1077,8 @@ int main(void) {
         check(strict, "every line of the machine block is one key=value with a space-free key"
               " -- the block is data for a checker, not prose");
         check([shaped rangeOfString:@"ml.video.frames.received=1200"].location != NSNotFound &&
-              [shaped rangeOfString:@"ml.video.frames.rendered=1150"].location != NSNotFound,
+              [shaped rangeOfString:@"ml.video.frames.rendered=1150"].location != NSNotFound &&
+              [shaped containsString:@"ml.video.measurement_window_ms=1150\n"],
               "the frame counters are separately addressable, so a checker does not split a "
               "sentence to get a number");
         check([shaped rangeOfString:@"ml.video.format=unknown"].location != NSNotFound,
@@ -1203,7 +1307,7 @@ int main(void) {
         acceptance.decodedFrames = 11980;
         acceptance.renderedFrames = 11900;
         acceptance.receivedBytes = 1073741824;
-        acceptance.renderedFps = 119.4f;
+        acceptance.videoMeasurementWindowMs = 99665;
         acceptance.jitterMs = 2.1f;
         acceptance.videoFormatName = @"HEVC";
         acceptance.hasReconnectState = YES;
@@ -1939,6 +2043,20 @@ def main():
           "VIDEO_FORMAT_MASK_AV1" in snapshot,
           "the codec name is decoded from the negotiated format with the same masks the "
           "on-screen stats use")
+    check(scope_block.count("[renderer actualPresentationMetrics]") == 1 and
+          "state.actualPresentation = [renderer actualPresentationMetrics];" in scope_block,
+          "the report takes one snapshot from the drawable presentation observer")
+    check("Connection *connection = self.streamMan.connection;" in scope_block and
+          "MLVideoRequest request = connection.videoRequest;" in scope_block and
+          "VideoDecoderRenderer *renderer = connection.renderer;" in scope_block,
+          "requested video and renderer observations belong to the same connection")
+    renderer = read("Limelight/Stream/VideoDecoderRenderer.m")
+    check(renderer.count("self.completedVideoStats =") == 2 and
+          "self.completedVideoStats = (VideoStats){0};" in renderer and
+          "self.completedVideoStats = completedStats;" in renderer and
+          "VideoStats stats = renderer.completedVideoStats;" in scope_block and
+          "state.videoMeasurementAgeMs = nowMs - stats.lastUpdatedTimestamp;" in scope_block,
+          "only the closed window feeds receive rates, and setup clears it for the next stream")
     inventory_builds = read(HID_INVENTORY)
     check("[inventory noteSessionStartedWithDriverName:" in inventory_builds and
           "MLControllerDriverNameForIndex(self.controllerDriver)" in inventory_builds and

@@ -21,7 +21,8 @@ vc=root/'Limelight/macOS/ViewControllers'
 mouse=(vc/'StreamViewController+MouseCapture.m').read_text()
 menu=(vc/'StreamViewController+MenuUI.m').read_text()
 internal=(vc/'StreamViewController_Internal.h').read_text()
-run_runtime_probe(mouse,menu,internal,self_test='--self-test' in sys.argv)
+edgeui=(vc/'MLEdgeMenuUI.m').read_text()
+run_runtime_probe(mouse, menu, internal, edgeui, self_test='--self-test' in sys.argv)
 band=re.search(r'MLEdgeSensorBandWidth = ([0-9.]+)', internal)
 assert band and 8.0 <= float(band.group(1)) <= 16.0, 'summon band must stay findable after release without growing into the old 24pt regression'
 # The locked-mode slam gesture is deleted, not tuned. Out-and-back-and-out motion inside
@@ -112,15 +113,13 @@ assert 'edgeMenuInteractionRectInBounds' not in click, 'the invisible expanded b
 # The gate is pointer authority. The capture flag alone refused the click in remote
 # desktop mode, where capture stays on and the tab lights anyway.
 assert '(self.isMouseCaptured && !self.isRemoteDesktopMode)' in click, 'the tab click is gated on the capture flag rather than on pointer authority'
-peek = float(constant('MLEdgeMenuButtonVisiblePeek'))
 idle, lit = float(constant('MLEdgeMenuHandleIdleThickness')), float(constant('MLEdgeMenuHandleArmedThickness'))
 slop = float(constant('MLEdgeMenuHandleHitSlop'))
-assert peek >= 24.0, 'the dock has shrunk back to a seam nobody can find or aim at'
+gap = float(constant('MLEdgeMenuHandleOuterGap'))
 assert lit > idle >= 12.0, 'arming the tab changes nothing the player can see'
-assert lit <= peek, 'the armed tab is drawn wider than the panel that carries it'
 assert 0.0 <= slop <= 2.0, 'the click tolerance has grown back into a second sensor'
-assert idle + 2.0 + slop <= 18.0, 'an idle click reaches deeper into the frame than the tab it can see'
-assert lit + 2.0 + slop <= 36.0, 'a lit click reaches deeper into the frame than the tab it can see'
+assert idle + gap + slop <= 18.0, 'an idle click reaches deeper into the frame than the tab it can see'
+assert lit + gap + slop <= 36.0, 'a lit click reaches deeper into the frame than the tab it can see'
 # One gate decides whether the bar may answer at all, and the runtime probe deliberately
 # stubs it away. That makes the gate's own contents a static contract: losing focus, app
 # inactivity, miniaturising, a Space switch, a fullscreen transition, a stop and a reconnect
@@ -223,18 +222,11 @@ assert 'currentStreamHealthBadgeText' in ensure, \
 # matrix read that as "the handle is gone" while the app still had it). The
 # panel owns its geometry and opts out of that one clamp; a future refactor
 # that drops the opt-out silently re-breaks top docking.
-edgeui=(vc/'MLEdgeMenuUI.m').read_text()
 assert 'constrainFrameRect:(NSRect)frame toScreen:' in edgeui, \
     'the edge panel lost its menu-bar clamp opt-out: a top-docked handle gets cut in half again'
 
 
-# Input ownership for the edge dock is one contract with two halves. The panel owns
-# ignoresMouseEvents and grants it in exactly one phase (Hidden); the handle owns
-# hitTest and, while collapsed, answers only on the drawn strip plus its own slop.
-# A collapsed panel that set ignoresMouseEvents would make the clickable tab dead
-# again (the exact regression 85783864 fixed), and a compact hit rect that grew past
-# the plate would let an invisible overlay swallow game clicks. Pin both halves
-# structurally; the runtime probe pins the phase/flag behaviour.
+# A view returning nil from hitTest cannot forward a click to a different window.
 def pinned_input_contract(menu_src, edgeui_src):
     tracking = method(menu_src, 'self.edgeMenuButton.hoverHandler =')
     assert re.search(
@@ -252,18 +244,28 @@ def pinned_input_contract(menu_src, edgeui_src):
         'the collapsed panel no longer stays clickable: only Hidden may take native input away'
     assert 'MLEdgeMenuPhaseCollapsed' not in transition.split('ignoresMouseEvents')[1].split(';')[0], \
         'a collapsed-phase clause is back on ignoresMouseEvents: the drawn tab cannot be clicked'
+    frame = method(menu_src, '- (NSRect)collapsedFrameForEdgeMenuPanelInScreenRect:')
+    assert 'return [self edgeMenuVisibleHandleRectInBounds:screenRect];' in frame, \
+        'the transparent panel again owns space outside the clickable tab'
+    appearance = method(menu_src, '- (void)updateEdgeMenuButtonAppearance')
+    assert 'self.edgeMenuPhase == MLEdgeMenuPhaseCollapsed' in appearance and \
+        '[self collapsedFrameForEdgeMenuPanelInScreenRect:anchorRect]' in appearance and \
+        '[self.edgeMenuPanel setFrame:panelFrame display:YES];' in appearance, \
+        'arming changes the drawing without resizing the window that owns clicks'
     hit = method(edgeui_src, '- (NSView *)hitTest:(NSPoint)point')
-    assert 'self.compactAppearance' in hit and 'if (NSIsEmptyRect(_compactHitRect)) return nil;' in hit, \
-        'the collapsed handle lost its narrow hit rect: an unseen overlay area can swallow stream clicks'
-    assert 'return NSPointInRect(localPoint, _compactHitRect) ? self : nil;' in hit, \
-        'the collapsed handle answers outside its drawn strip'
+    assert 'self.compactAppearance' in hit and 'return NSPointInRect(localPoint, self.bounds) ? self : nil;' in hit, \
+        'the collapsed handle is ignoring part of the window that owns clicks'
     layout = method(edgeui_src, '- (void)layout')
-    assert '_compactHitRect = NSZeroRect;' in layout, \
-        'the compact hit rect is no longer reset every layout pass: a moved tab keeps answering on its old strip'
-    assert '_compactHitRect = NSInsetRect(plateFrame, -MLEdgeMenuHandleHitSlop, -MLEdgeMenuHandleHitSlop);' in layout, \
-        'the compact hit rect no longer follows the drawn plate plus its declared slop'
+    bottom = layout.split('case MLFreeMouseExitEdgeBottom:', 1)[1].split('break;', 1)[0]
+    assert 'plateFrame.origin.y += depth - outerGap - thickness;' in bottom, \
+        'the bottom plate is offset from the wrong edge in flipped coordinates'
+    assert 'activationHandler' not in method(edgeui_src, '- (void)mouseDown:'), \
+        'native panel presses open controls before release'
+    release = method(edgeui_src, '- (void)mouseUp:')
+    assert 'if (!_pressActive || self.hidden) return;' in release and 'self.activationHandler(event);' in release, \
+        'native panel releases fail to pair with a locally owned press'
 pinned_input_contract(menu, edgeui)
-print('PASS input ownership: collapsed panel clickable, stream protected by the compact hit rect')
+print('PASS input ownership: collapsed window matches the clickable strip and opens on release')
 if '--self-test' in sys.argv:
     legacy_input = menu.replace(
         'self.edgeMenuPanel.ignoresMouseEvents = phase == MLEdgeMenuPhaseHidden;',
@@ -274,22 +276,24 @@ if '--self-test' in sys.argv:
     except AssertionError as error:
         assert 'ignoresMouseEvents' in str(error) or 'collapsed' in str(error).lower(), error
     print('PASS negative control: collapsed ignoresMouseEvents regression is rejected')
-    blind_hit = edgeui.replace('if (NSIsEmptyRect(_compactHitRect)) return nil;', '')
+    oversized = menu.replace('return [self edgeMenuVisibleHandleRectInBounds:screenRect];',
+                             'return [self expandedFrameForEdgeMenuButtonInBounds:screenRect];')
     try:
-        pinned_input_contract(menu, blind_hit)
-        raise AssertionError('the input contract accepts a handle with no empty-rect guard')
+        pinned_input_contract(oversized, edgeui)
     except AssertionError as error:
-        assert 'hit rect' in str(error), error
-    print('PASS negative control: unguarded compact hit rect is rejected')
-    drift_layout = edgeui.replace(
-        '_compactHitRect = NSInsetRect(plateFrame, -MLEdgeMenuHandleHitSlop, -MLEdgeMenuHandleHitSlop);',
-        '_compactHitRect = NSMakeRect(0, 0, 56, 56);')
+        assert 'transparent panel' in str(error), error
+    else:
+        raise AssertionError('the input contract accepts a window wider than its collapsed tab')
+    print('PASS negative control: a transparent window over the stream is rejected')
+    drift_layout = edgeui.replace('plateFrame.origin.y += depth - outerGap - thickness;',
+                                  'plateFrame.origin.y += outerGap;')
     try:
         pinned_input_contract(menu, drift_layout)
-        raise AssertionError('the input contract accepts a hit rect that ignores the drawing')
     except AssertionError as error:
-        assert 'plate' in str(error) or 'reset' in str(error), error
-    print('PASS negative control: hit rect detached from the drawn plate is rejected')
+        assert 'bottom plate' in str(error), error
+    else:
+        raise AssertionError('the input contract accepts the inverted bottom plate')
+    print('PASS negative control: the bottom plate must use flipped geometry')
 
 rebuild=method(menu,'- (void)rebuildStreamMenu')
 assert rebuild.index('if (self.edgeMenuMenuVisible) return;') < rebuild.index('[self.streamMenu removeAllItems]'), 'live updates can mutate the tracked menu'

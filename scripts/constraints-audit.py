@@ -384,10 +384,11 @@ fetch_start = fetch.find("fetch_archive() {")
 check(fetch_start >= 0,
       "dependency downloads share one fetch helper instead of one curl per dependency")
 fetch_body = fetch[fetch_start:fetch.index("\n}", fetch_start)] if fetch_start >= 0 else ""
-unheld = [flag for flag in ("--retry", "--connect-timeout", "--speed-limit", "verify_archive")
+unheld = [flag for flag in ("for attempt in 1 2 3;", "--retry 0", "--max-time 180",
+                            "--connect-timeout", "--speed-limit", 'verify_archive "$out" "$expected"')
           if flag not in fetch_body]
 check(not unheld,
-      "the fetch helper retries a stalled connection and verifies the archive before unzipping"
+      "the fetch helper bounds retries and checks archive integrity before extraction"
       if not unheld else
       "the fetch helper no longer does these: " + ", ".join(unheld))
 bypassed = [name for name in ("XCFRAMEWORKS_URL", "OPENSSL_URL")

@@ -459,11 +459,6 @@ static void MLFinishUSBHubMenu(NSMenu *devices, NSMenu *hubs) {
     self.edgeMenuLifecycleToken += 1;
     [self resetEdgeSensorSummonState];
     [self cancelEdgeMenuAutoCollapse];
-    // Whether the stream sees a mouse event at all is decided here and nowhere else:
-    // a hitTest that returns nil only hands the event to the panel's content view, it does
-    // not push the click through to the window below. Collapsed therefore stays clickable,
-    // and it is MLEdgeMenuHandleView's narrowed compact hit rect - the drawn strip plus its
-    // own slop, nothing more - that keeps the rest of the 56pt panel transparent to the game.
     self.edgeMenuPanel.ignoresMouseEvents = phase == MLEdgeMenuPhaseHidden;
     if (phase == MLEdgeMenuPhaseHidden) {
         self.edgeMenuTemporaryReleaseActive = NO;
@@ -539,29 +534,27 @@ static void MLFinishUSBHubMenu(NSMenu *devices, NSMenu *hubs) {
     return minValue + available * MIN(MAX(self.edgeMenuButtonEdgeRatio, 0.0), 1.0);
 }
 
-- (NSRect)edgeMenuFrameInRect:(NSRect)rect expanded:(BOOL)expanded {
+- (NSRect)expandedFrameForEdgeMenuButtonInBounds:(NSRect)rect {
     CGFloat coordinate = [self resolvedEdgeMenuCoordinateInRect:rect];
     switch (self.edgeMenuDockEdge) {
         case MLFreeMouseExitEdgeLeft:
-            return NSMakeRect(expanded ? NSMinX(rect) : NSMinX(rect) - MLEdgeMenuButtonWidth + MLEdgeMenuButtonVisiblePeek,
-                              coordinate,
+            return NSMakeRect(NSMinX(rect), coordinate,
                               MLEdgeMenuButtonWidth,
                               MLEdgeMenuButtonHeight);
         case MLFreeMouseExitEdgeTop:
             return NSMakeRect(coordinate,
-                              expanded ? NSMaxY(rect) - MLEdgeMenuButtonHeight : NSMaxY(rect) - MLEdgeMenuButtonVisiblePeek,
+                              NSMaxY(rect) - MLEdgeMenuButtonHeight,
                               MLEdgeMenuButtonWidth,
                               MLEdgeMenuButtonHeight);
         case MLFreeMouseExitEdgeBottom:
             return NSMakeRect(coordinate,
-                              expanded ? NSMinY(rect) : NSMinY(rect) - MLEdgeMenuButtonHeight + MLEdgeMenuButtonVisiblePeek,
+                              NSMinY(rect),
                               MLEdgeMenuButtonWidth,
                               MLEdgeMenuButtonHeight);
         case MLFreeMouseExitEdgeRight:
         case MLFreeMouseExitEdgeNone:
         default:
-            return NSMakeRect(expanded ? NSMaxX(rect) - MLEdgeMenuButtonWidth : NSMaxX(rect) - MLEdgeMenuButtonVisiblePeek,
-                              coordinate,
+            return NSMakeRect(NSMaxX(rect) - MLEdgeMenuButtonWidth, coordinate,
                               MLEdgeMenuButtonWidth,
                               MLEdgeMenuButtonHeight);
     }
@@ -639,11 +632,11 @@ static void MLFinishUSBHubMenu(NSMenu *devices, NSMenu *hubs) {
 }
 
 - (NSRect)collapsedFrameForEdgeMenuPanelInScreenRect:(NSRect)screenRect {
-    return [self edgeMenuFrameInRect:screenRect expanded:NO];
+    return [self edgeMenuVisibleHandleRectInBounds:screenRect];
 }
 
 - (NSRect)expandedFrameForEdgeMenuPanelInScreenRect:(NSRect)screenRect {
-    return [self edgeMenuFrameInRect:screenRect expanded:YES];
+    return [self expandedFrameForEdgeMenuButtonInBounds:screenRect];
 }
 
 - (NSRect)frameForCurrentEdgeMenuPanelStateInScreenRect:(NSRect)screenRect {
@@ -656,14 +649,6 @@ static void MLFinishUSBHubMenu(NSMenu *devices, NSMenu *hubs) {
     return exitEdge != MLFreeMouseExitEdgeNone && exitEdge == self.edgeMenuDockEdge;
 }
 
-- (NSRect)collapsedFrameForEdgeMenuButtonInBounds:(NSRect)bounds {
-    return [self edgeMenuFrameInRect:bounds expanded:NO];
-}
-
-- (NSRect)expandedFrameForEdgeMenuButtonInBounds:(NSRect)bounds {
-    return [self edgeMenuFrameInRect:bounds expanded:YES];
-}
-
 - (CGFloat)edgeMenuHandleThickness {
     return self.edgeMenuHandleArmed ? MLEdgeMenuHandleArmedThickness : [self edgeMenuHandleIdleThicknessPoints];
 }
@@ -674,10 +659,9 @@ static void MLFinishUSBHubMenu(NSMenu *devices, NSMenu *hubs) {
 // 56pt switch that was never drawn. The 2pt of air on the screen side counts as the
 // tab's; the inward margin is the only tolerance added.
 - (NSRect)edgeMenuVisibleHandleRectInBounds:(NSRect)bounds {
-    NSRect dock = [self collapsedFrameForEdgeMenuButtonInBounds:bounds];
-    CGFloat thickness = [self edgeMenuHandleThickness] + 2.0 + MLEdgeMenuHandleHitSlop;
-    CGFloat shortest = MIN(NSWidth(bounds), NSHeight(bounds));
-    CGFloat along = MIN(MLEdgeMenuHandleLength, shortest - 8.0);
+    NSRect dock = [self expandedFrameForEdgeMenuButtonInBounds:bounds];
+    CGFloat thickness = [self edgeMenuHandleThickness] + MLEdgeMenuHandleOuterGap + MLEdgeMenuHandleHitSlop;
+    CGFloat along = MLEdgeMenuHandleLength;
     BOOL verticalDock = self.edgeMenuDockEdge == MLFreeMouseExitEdgeLeft ||
                         self.edgeMenuDockEdge == MLFreeMouseExitEdgeRight;
     CGFloat cross = verticalDock
@@ -685,13 +669,13 @@ static void MLFinishUSBHubMenu(NSMenu *devices, NSMenu *hubs) {
         : dock.origin.x + (NSWidth(dock) - along) / 2.0;
     switch (self.edgeMenuDockEdge) {
         case MLFreeMouseExitEdgeLeft:
-            return NSMakeRect(NSMinX(bounds), cross, thickness, along);
+            return NSIntersectionRect(bounds, NSMakeRect(NSMinX(bounds), cross, thickness, along));
         case MLFreeMouseExitEdgeRight:
-            return NSMakeRect(NSMaxX(bounds) - thickness, cross, thickness, along);
+            return NSIntersectionRect(bounds, NSMakeRect(NSMaxX(bounds) - thickness, cross, thickness, along));
         case MLFreeMouseExitEdgeTop:
-            return NSMakeRect(cross, NSMaxY(bounds) - thickness, along, thickness);
+            return NSIntersectionRect(bounds, NSMakeRect(cross, NSMaxY(bounds) - thickness, along, thickness));
         case MLFreeMouseExitEdgeBottom:
-            return NSMakeRect(cross, NSMinY(bounds), along, thickness);
+            return NSIntersectionRect(bounds, NSMakeRect(cross, NSMinY(bounds), along, thickness));
         case MLFreeMouseExitEdgeNone:
         default:
             return NSZeroRect;
@@ -750,7 +734,7 @@ static void MLFinishUSBHubMenu(NSMenu *devices, NSMenu *hubs) {
 - (NSRect)frameForEdgeMenuButtonInBounds:(NSRect)bounds {
     return self.edgeMenuButtonExpanded
         ? [self expandedFrameForEdgeMenuButtonInBounds:bounds]
-        : [self collapsedFrameForEdgeMenuButtonInBounds:bounds];
+        : [self edgeMenuVisibleHandleRectInBounds:bounds];
 }
 
 - (void)cancelEdgeMenuAutoCollapse {
@@ -921,9 +905,15 @@ static void MLFinishUSBHubMenu(NSMenu *devices, NSMenu *hubs) {
     // and the phase transition clears the flag before the bar is on screen anyway.
     self.edgeMenuButton.armedAppearance = self.edgeMenuHandleArmed && !self.edgeMenuButtonExpanded;
     self.edgeMenuButton.dockEdge = self.edgeMenuDockEdge;
-    // Wave C: push the clamped idle-tab thickness so the drawing and the
-    // hit-test measure the same tab; zero is read as the shipped 14pt.
-    self.edgeMenuButton.idleThicknessPoints = [self edgeMenuHandleIdleThicknessPoints];
+    if (self.edgeMenuPhase == MLEdgeMenuPhaseCollapsed && self.edgeMenuPanel.isVisible && !self.edgeMenuButton.hidden) {
+        NSRect anchorRect = [self edgeMenuAnchorRectInScreen];
+        if (!NSIsEmptyRect(anchorRect)) {
+            NSRect panelFrame = [self collapsedFrameForEdgeMenuPanelInScreenRect:anchorRect];
+            if (!NSEqualRects(self.edgeMenuPanel.frame, panelFrame)) {
+                [self.edgeMenuPanel setFrame:panelFrame display:YES];
+            }
+        }
+    }
 }
 
 - (void)handleEdgeMenuButtonDragWithState:(NSGestureRecognizerState)state translation:(NSPoint)translation {
@@ -1315,7 +1305,9 @@ static void MLFinishUSBHubMenu(NSMenu *devices, NSMenu *hubs) {
         if (!strongSelf.edgeMenuButtonExpanded && !strongSelf.edgeMenuTemporaryReleaseActive &&
             !strongSelf.edgeMenuDragging && !strongSelf.edgeMenuMenuVisible) {
             [strongSelf ensureStreamWindowKeyIfPossible];
-            [strongSelf summonEdgeMenuDockForEdge:strongSelf.edgeMenuDockEdge reason:@"handle-click"];
+            NSString *reason = strongSelf.isMouseCaptured && strongSelf.isRemoteDesktopMode
+                ? @"edge-tab-click" : @"handle-click";
+            [strongSelf summonEdgeMenuDockForEdge:strongSelf.edgeMenuDockEdge reason:reason];
             return;
         }
         [strongSelf handleStreamMenuButtonPressed:strongSelf.edgeMenuButton event:event];

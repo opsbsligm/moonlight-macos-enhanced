@@ -364,6 +364,15 @@ static void ConnectionClearRuntimeTargets(Connection *conn) {
     return CurrentConnection();
 }
 
+- (MLVideoRequest)videoRequest {
+    return (MLVideoRequest){
+        .width = _streamConfig.width,
+        .height = _streamConfig.height,
+        .fps = _streamConfig.fps,
+        .bitrateKbps = _streamConfig.bitrate,
+    };
+}
+
 - (VideoDecoderRenderer *)renderer {
     return ConnectionGetRendererSnapshot(self);
 }
