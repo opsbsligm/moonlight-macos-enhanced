@@ -3169,6 +3169,7 @@ static void MLRetireDecoder(VTDecompressionSessionRef session CF_CONSUMED)
             _submitProgress.sampleFailures++;
             os_unfair_lock_unlock(&_statsLock);
         }
+    }
 }
 
 - (BOOL)setupWithVideoFormat:(int)codec
