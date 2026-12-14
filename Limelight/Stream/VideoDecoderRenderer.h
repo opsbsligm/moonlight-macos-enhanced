@@ -122,7 +122,9 @@ static inline bool MLVideoWindowShouldWarn(VideoStats window, uint64_t lastEndMs
 
 @property(nonatomic, readonly) VideoStats videoStats;
 /// Last closed receive window. Per-frame decode and render updates cannot refresh it.
-@property(atomic, readonly) VideoStats completedVideoStats;
+/// Accessors are both user-defined under _statsLock, so the attribute is
+/// declaration-consistency only (no codegen); kept nonatomic to match the .m extension.
+@property(nonatomic, readonly) VideoStats completedVideoStats;
 /// Independent Metal drawable observations; available=NO means no fresh measured FPS.
 /// Present wait is client submission-to-display time, not input-to-photon latency.
 - (NSDictionary<NSString *, NSNumber *> *)actualPresentationMetrics;
