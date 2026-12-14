@@ -960,6 +960,40 @@ jobs:
       # condition each turn it red.
       run: python3 scripts/interpolated-frame-count-tests.py
 
+    - name: Verify the window that closes is the window the app reports
+      # A receive window is a full second of frames, and when it closes the
+      # receive thread counts how many windows in a row had no decode, or had a
+      # decode but no source submit, and stamps when the streak began. That
+      # tally is the difference between a stream that is actually stuck and a
+      # timer that happened to look away for a moment, so it is the number the
+      # stall warning is built on. Until now none of that was played: the math
+      # lived in three inline functions in the renderer header and was only
+      # exercised by whatever a real stream happened to do, which is exactly
+      # how a reset can be mistaken for a stall -- the live counters are zeroed
+      # when the window rolls over, a timer that misses a tick or visits one
+      # twice reads a window that is no longer there, and nothing anywhere said
+      # whether the closed window it did read was still fresh or was the same
+      # one it had already warned about. The harness compiles the three
+      # functions out of the shipping header and plays them against hand-built
+      # windows: a complete window rates at its per-second count and starts no
+      # streak; a window with no decode starts a streak at one and, when the
+      # previous window closed exactly at this start, continues it instead of
+      # restarting it; a decoded-but-never-rendered window is the source-submit
+      # streak, not the decode one; a sub-second window counts for nothing; and
+      # a recovered window clears the streak even when it is adjacent to one.
+      # Freshness turns on at a closed full window and off at fifteen hundred
+      # milliseconds plus one, and the warn decision reports a threshold
+      # crossing once and then only on a real jump, never again for a window it
+      # has already seen. Two mutations -- a fresh band that drops its
+      # inclusive edge, and a warn decision that re-reports without a new
+      # quartile -- each have to turn their assertion red. The wiring is
+      # checked as text too: the receive thread feeds the previous closed
+      # window forward, the closed window is published as an atomic snapshot,
+      # and the diagnostics read that snapshot gated on freshness and a
+      # watermark that advances only past a newer window, so a repeated tick
+      # reports nothing twice.
+      run: python3 scripts/video-window-completion-tests.py
+
     - name: Verify the scalers' output is counted and the windows that need them get them
       # Two scalers can enlarge a stream in this renderer -- MetalFX inside
       # the render pass, the Video Toolbox processor before it -- and until

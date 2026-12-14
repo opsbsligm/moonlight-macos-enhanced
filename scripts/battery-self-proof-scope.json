@@ -34,6 +34,9 @@
         "Limelight/Stream/ActualPresentationMetrics.h",
         "Limelight/Stream/EnhancedPresentationPolicy.h",
         "Limelight/Stream/EnhancementProcessingPolicy.h",
+        "Limelight/Stream/MLFramePacer.h",
+        "Limelight/Stream/MLFramePacer.m",
+        "Limelight/Stream/VideoDecoderRenderer.h",
         "Limelight/Stream/VideoDecoderRenderer.m",
         "Limelight/macOS/ViewControllers/StreamViewController+Diagnostics.m",
         "scripts/apple_toolchain.py",
@@ -43,6 +46,7 @@
         "scripts/fixtures/async-enhancement-lifecycle.m",
         "scripts/fixtures/async-interpolation-lifecycle.m",
         "scripts/fixtures/enhanced-queue-depth.m",
+        "scripts/fixtures/frame-pacer-lifetime.m",
         "scripts/vt-enhancement-probe.py"
       ],
       "forms": [

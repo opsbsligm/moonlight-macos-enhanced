@@ -474,6 +474,7 @@ static const NSTimeInterval MLStatsOverlayRefreshIntervalSec = 0.5;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *inputDiagnosticsRearmDeferredReasons;
 @property (nonatomic) BOOL streamHealthSawPayload;
 @property (nonatomic) NSUInteger streamHealthNoPayloadStreak;
+@property (nonatomic) uint64_t streamHealthLastClosedWindowMs;
 @property (nonatomic) NSUInteger streamHealthNoDecodeStreak;
 @property (nonatomic) NSUInteger streamHealthNoRenderStreak;
 @property (nonatomic) NSUInteger streamHealthHighDropStreak;

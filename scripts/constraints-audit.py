@@ -1777,14 +1777,14 @@ check(enhanced_present.count("presentDrawable:drawable") == 2
 
 # The Metal path takes its cadence from the CVDisplayLink callback, not from MTKView's own
 # timer: `setupMetalRenderer` parks the view (`paused = YES`, `enableSetNeedsDisplay = NO`)
-# and every frame reaches the panel through `requestEnhancedDraw` -> `-[MTKView draw]`, which
-# the display-link callback calls. The three facts are one mechanism, and the load-bearing one
-# is the paused guard inside `requestEnhancedDraw` -- if someone un-parks the view to "let
+# and every frame reaches the panel through `requestEnhancedDrawForGeneration:` -> `-[MTKView draw]`,
+# which the display-link callback calls. The three facts are one mechanism, and the load-bearing one
+# is the paused guard inside `requestEnhancedDrawForGeneration:` -- if someone un-parks the view to "let
 # MTKView drive it" the guard starts returning early, the manual trigger silently stops firing,
 # and the panel goes black while the build stays green. `preferredFramesPerSecond` is set but
 # never drives rendering under `paused`, so this rule deliberately says nothing about it.
 metal_setup = method_body(renderer, "- (BOOL)setupMetalRenderer")
-renderer_request_draw = method_body(renderer, "- (void)requestEnhancedDraw")
+renderer_request_draw = method_body(renderer, "- (void)requestEnhancedDrawForGeneration:(uint64_t)generation\n{")
 renderer_start = method_body(renderer, "- (void)start")
 check("_metalView.paused = YES;" in metal_setup
       and "_metalView.enableSetNeedsDisplay = NO;" in metal_setup,
@@ -1793,18 +1793,19 @@ check("_metalView.paused = YES;" in metal_setup
       and "_metalView.enableSetNeedsDisplay = NO;" in metal_setup
       else "the enhanced Metal view is no longer parked, so MTKView's own timer races the "
            "display link over when a frame reaches the panel")
-check("if (!_metalView.isPaused)" in renderer_request_draw
-      and "[self->_metalView draw]" in renderer_request_draw,
-      "the manual draw trigger fires only while the view is parked, matching how it is set up"
-      if "if (!_metalView.isPaused)" in renderer_request_draw
-      and "[self->_metalView draw]" in renderer_request_draw
-      else "requestEnhancedDraw stopped asserting the view is parked before drawing it, so a "
-           "setup change can flip the guard and silently kill every manual draw")
-check("CVDisplayLinkSetOutputCallback(self->_displayLink, displayLinkCallback" in renderer_start,
-      "the display-link callback is the driver that fires the manual draw"
-      if "CVDisplayLinkSetOutputCallback(self->_displayLink, displayLinkCallback" in renderer_start
-      else "the display link no longer wires displayLinkCallback, so the enhanced path has no "
-           "timer and every draw depends on somebody else calling requestEnhancedDraw")
+parked_draw = re.search(
+    r'view = self->_metalView;\s*\}\s*(?://[^\n]*\n\s*)*'
+    r'if \(!view\.isPaused\) return;\s*\[view draw\];', renderer_request_draw)
+check(parked_draw is not None and renderer_request_draw.count('[view draw]') == 1,
+      "the manual draw trigger fires only while its captured Metal view is parked")
+link_handler = re.search(
+    r'CVDisplayLinkSetOutputHandler\(link, \^CVReturn\(CVDisplayLinkRef source,.*?'
+    r'VideoDecoderRenderer \*renderer = weakRenderer;.*?\[renderer->_displayPullLock tryLock\].*?'
+    r'return displayLinkCallback\(source, renderer\);\s*\} @finally \{.*?'
+    r'\[renderer->_displayPullLock unlock\];.*?\}\);', renderer_start, re.S)
+check(link_handler is not None and renderer_start.index('self->_displayLink = link;') < link_handler.start()
+      < renderer_start.index('CVDisplayLinkStart(link)'),
+      "the registered display-link handler drives the pull callback and releases its lease on every exit")
 
 
 # A texture cache either outlives the frame that used it or it does not: a CVMetalTexture
@@ -4142,6 +4143,7 @@ if run_battery:
                           os.path.join("scripts", "enhancement-engine-resolution-tests.py"),
                           os.path.join("scripts", "frame-interpolation-status-tests.py"),
                           os.path.join("scripts", "interpolated-frame-count-tests.py"),
+                          os.path.join("scripts", "video-window-completion-tests.py"),
                           os.path.join("scripts", "interpolation-source-format-tests.py"),
                           os.path.join("scripts", "interpolation-output-pool-tests.py"),
                           os.path.join("scripts", "scaling-output-evidence-tests.py"),

@@ -1043,6 +1043,7 @@ static NSString *MLVideoFormatName(int videoFormat) {
 
 - (void)resetStreamHealthDiagnostics {
     self.streamHealthSawPayload = NO;
+    self.streamHealthLastClosedWindowMs = 0;
     self.streamHealthNoPayloadStreak = 0;
     self.streamHealthNoDecodeStreak = 0;
     self.streamHealthNoRenderStreak = 0;
@@ -1146,11 +1147,16 @@ static NSString *MLVideoFormatName(int videoFormat) {
 
 - (void)pollStreamHealthDiagnostics:(NSTimer *)timer {
     (void)timer;
-    if (!self.streamMan || !self.streamMan.connection || !self.streamMan.connection.renderer) {
+    Connection *connection = self.streamMan.connection;
+    VideoDecoderRenderer *renderer = connection.renderer;
+    if (!renderer) {
         return;
     }
 
-    VideoStats stats = self.streamMan.connection.renderer.videoStats;
+    [connection logAudioProgress];
+    // Keep startup, payload freshness and reconnect on the live snapshot.
+    VideoStats stats = renderer.videoStats;
+    VideoStats closed = renderer.completedVideoStats;
     uint64_t nowMs = [self nowMs];
     uint64_t nowStatsMs = LiGetMillis();
     BOOL statsTimestampValid = (stats.lastUpdatedTimestamp > 0 && nowStatsMs >= stats.lastUpdatedTimestamp);
@@ -1199,17 +1205,19 @@ static NSString *MLVideoFormatName(int videoFormat) {
         self.streamHealthFrozenStatsStreak = 0;
     }
 
-    if ((hasPayloadInWindow || hasProgressSinceLast) && stats.decodedFrames == 0) {
-        self.streamHealthNoDecodeStreak += 1;
-    } else {
-        self.streamHealthNoDecodeStreak = 0;
+    // The receive thread counts consecutive windows. A timer can miss a window
+    // or visit it twice, and can run just after the live counters reset.
+    BOOL freshWindow = MLVideoWindowIsFresh(closed, nowStatsMs);
+    uint64_t lastEndMs = self.streamHealthLastClosedWindowMs;
+    BOOL warnDecode = freshWindow && MLVideoWindowShouldWarn(closed, lastEndMs, closed.noDecodeWindows,
+                                                           (uint32_t)self.streamHealthNoDecodeStreak);
+    BOOL warnRender = freshWindow && MLVideoWindowShouldWarn(closed, lastEndMs, closed.noSourceSubmitWindows,
+                                                           (uint32_t)self.streamHealthNoRenderStreak);
+    if (freshWindow && closed.lastUpdatedTimestamp > lastEndMs) {
+        self.streamHealthLastClosedWindowMs = closed.lastUpdatedTimestamp;
     }
-
-    if (stats.decodedFrames > 0 && stats.renderedFrames == 0) {
-        self.streamHealthNoRenderStreak += 1;
-    } else {
-        self.streamHealthNoRenderStreak = 0;
-    }
+    self.streamHealthNoDecodeStreak = freshWindow ? closed.noDecodeWindows : 0;
+    self.streamHealthNoRenderStreak = freshWindow ? closed.noSourceSubmitWindows : 0;
 
     float dropRate = 0.0f;
     if (stats.totalFrames > 0) {
@@ -1329,26 +1337,16 @@ static NSString *MLVideoFormatName(int videoFormat) {
         }
     }
 
-    if (self.streamHealthNoDecodeStreak == 2 || (self.streamHealthNoDecodeStreak > 2 && self.streamHealthNoDecodeStreak % 4 == 0)) {
-        Log(LOG_W, @"[diag] Decode stall suspected for %lus (payload present but decodedFrames==0). rf=%u df=%u ren=%u bytes=%llu jitter=%.2fms rtt=%@",
-            (unsigned long)self.streamHealthNoDecodeStreak,
-            stats.receivedFrames,
-            stats.decodedFrames,
-            stats.renderedFrames,
-            (unsigned long long)stats.receivedBytes,
-            stats.jitterMs,
-            rttLogText);
+    if (warnDecode) {
+        Log(LOG_W, @"[diag] Decode stall suspected for %u complete windows. rf=%u df=%u ren=%u bytes=%llu jitter=%.2fms rtt=%@",
+            closed.noDecodeWindows, closed.receivedFrames, closed.decodedFrames, closed.renderedFrames,
+            (unsigned long long)closed.receivedBytes, closed.jitterMs, rttLogText);
     }
 
-    if (self.streamHealthNoRenderStreak == 2 || (self.streamHealthNoRenderStreak > 2 && self.streamHealthNoRenderStreak % 4 == 0)) {
-        Log(LOG_W, @"[diag] Render stall suspected for %lus (decodedFrames>0 but renderedFrames==0). rf=%u df=%u ren=%u bytes=%llu jitter=%.2fms rtt=%@",
-            (unsigned long)self.streamHealthNoRenderStreak,
-            stats.receivedFrames,
-            stats.decodedFrames,
-            stats.renderedFrames,
-            (unsigned long long)stats.receivedBytes,
-            stats.jitterMs,
-            rttLogText);
+    if (warnRender) {
+        Log(LOG_W, @"[diag] Render stall suspected for %u complete windows. rf=%u df=%u ren=%u interpolated=%u bytes=%llu jitter=%.2fms rtt=%@",
+            closed.noSourceSubmitWindows, closed.receivedFrames, closed.decodedFrames, closed.renderedFrames,
+            closed.interpolatedFrames, (unsigned long long)closed.receivedBytes, closed.jitterMs, rttLogText);
     }
 
     if (self.streamHealthHighDropStreak == 2 || (self.streamHealthHighDropStreak > 2 && self.streamHealthHighDropStreak % 4 == 0)) {

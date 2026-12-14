@@ -16,12 +16,79 @@ POLICY = ROOT / 'Limelight/Stream/EnhancedPresentationPolicy.h'
 ENHANCEMENT_POLICY = ROOT / 'Limelight/Stream/EnhancementProcessingPolicy.h'
 enhancement_header = ENHANCEMENT_POLICY.read_text()
 actual_header = (ROOT/'Limelight/Stream/ActualPresentationMetrics.h').read_text()
+stats_header = (ROOT/'Limelight/Stream/VideoDecoderRenderer.h').read_text()
+window_policy = stats_header[stats_header.index('typedef struct {'):stats_header.index('@interface VideoDecoderRenderer')]
 DRIVER = r'''
 #include "EnhancedPresentationPolicy.h"
 #include "EnhancementProcessingPolicy.h"
 #include "ActualPresentationMetrics.h"
 #include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include "Window.h"
+static void windows(void) {
+    VideoStats previous = {0};
+    for (unsigned i = 0; i < 5; ++i) {
+        uint64_t end = (uint64_t[]){2000, 2016, 3500, 1000, 999}[i];
+        VideoStats w = {.measurementStartTimestamp = 1000, .totalFrames = 99,
+            .receivedFrames = 90, .decodedFrames = 86, .renderedFrames = 74,
+            .interpolatedFrames = 53, .scaledFrames = 12};
+        MLFinishVideoWindow(&w, end, previous);
+        double seconds = end > 1000 ? (end - 1000) / 1000.0 : 0;
+        #define RATE(field, n) assert(fabs(w.field - (seconds ? n / seconds : 0)) < 0.00001)
+        RATE(totalFps,99); RATE(receivedFps,90); RATE(decodedFps,86);
+        RATE(renderedFps,74); RATE(interpolatedFps,53); RATE(scaledFps,12);
+        #undef RATE
+        assert(MLVideoWindowIsFresh(w, end) == (i < 3));
+        assert(!MLVideoWindowIsFresh(w, end - 1));
+        assert(!MLVideoWindowIsFresh(w, end + 1501));
+        assert(w.noSourceSubmitWindows == 0 && w.noDecodeWindows == 0);
+    }
+    for (uint64_t i = 1; i <= 5; ++i) {
+        VideoStats w = {.measurementStartTimestamp = i * 1000, .receivedFrames = 36,
+            .decodedFrames = 36, .interpolatedFrames = 1};
+        MLFinishVideoWindow(&w, (i + 1) * 1000, previous);
+        assert(w.noSourceSubmitWindows == i && !w.noDecodeWindows);
+        assert(w.stallStartMs == 1000);
+        assert(MLVideoWindowShouldWarn(w, i * 1000, i, i - 1) == (i == 2 || i == 4));
+        assert(!MLVideoWindowShouldWarn(w, w.lastUpdatedTimestamp, i, 0));
+        if (i == 3 || i == 5) assert(MLVideoWindowShouldWarn(w, (i - 1) * 1000, i, i - 2));
+        assert(MLVideoWindowIsFresh(w, w.lastUpdatedTimestamp + 1500));
+        previous = w;
+    }
+    assert(!MLVideoWindowShouldWarn(previous, 7000, 5, 0));
+    VideoStats partial = {.measurementStartTimestamp = 6000, .receivedFrames = 1};
+    MLFinishVideoWindow(&partial, 6999, previous);
+    assert(!partial.noDecodeWindows && !MLVideoWindowIsFresh(partial, 6999));
+    VideoStats reset = {.measurementStartTimestamp = 6000, .receivedFrames = 1, .decodedFrames = 1};
+    assert(!MLVideoWindowIsFresh(reset, 6002));
+    reset.renderedFrames = 1;
+    MLFinishVideoWindow(&reset, 7000, previous);
+    assert(!reset.noSourceSubmitWindows && !reset.noDecodeWindows);
+    VideoStats lost = {.measurementStartTimestamp = 7000, .receivedBytes = 512};
+    MLFinishVideoWindow(&lost, 8000, reset);
+    assert(lost.noDecodeWindows == 1 && !lost.noSourceSubmitWindows);
+    VideoStats next = {.measurementStartTimestamp = 8000, .receivedFrames = 1};
+    MLFinishVideoWindow(&next, 9000, lost);
+    assert(next.noDecodeWindows == 2 && next.stallStartMs == 7000);
+    // A timer can miss recovery and encounter the same count in another streak.
+    assert(MLVideoWindowShouldWarn(next, 6000, 2, 2));
+    assert(MLVideoWindowShouldWarn(next, 7000, 2, 2));
+    assert(!MLVideoWindowShouldWarn(next, 8000, 2, 2));
+    next.measurementStartTimestamp = 9100;
+    MLFinishVideoWindow(&next, 10100, lost);
+    assert(next.noDecodeWindows == 1);
+    VideoStats empty = {.measurementStartTimestamp = 10100};
+    MLFinishVideoWindow(&empty, 11100, next);
+    assert(!empty.noDecodeWindows && !empty.noSourceSubmitWindows);
+    uint32_t last = UINT32_MAX - 1;
+    assert(MLVideoFrameGap(&last, 0) == 1 && !last);
+    assert(!MLVideoFrameGap(&last, 0) && !MLVideoFrameGap(&last, UINT32_MAX) && !last);
+    assert(MLVideoFrameGap(&last, 3) == 2 && last == 3);
+}
 int main(void) {
+    windows();
     assert(!MLInterpolationCanStageAfterSource(0,0,false));
     assert(MLInterpolationCanStageAfterSource(9,9,true));
     assert(!MLInterpolationCanStageAfterSource(10,9,true));
@@ -75,6 +142,20 @@ int main(void) {
     assert(!MLEnhancementShouldWait(false,100,101,10));
     assert(!MLEnhancementShouldWait(true,100,99,10));
     assert(!MLEnhancementShouldWait(true,100,100,0));
+    assert(MLEnhancementStableBudgetMs(0, 11) == 11);
+    assert(MLEnhancementStableBudgetMs(0, 0) == 0);
+    for (uint64_t delta = 0; delta <= 3; ++delta) {
+        assert(MLEnhancementStableBudgetMs(24, 24 + delta) == (delta > 2 ? 24 + delta : 24));
+        assert(MLEnhancementStableBudgetMs(24, 24 - delta) == (delta > 2 ? 24 - delta : 24));
+        assert(MLEnhancementStableBudgetMs(UINT64_MAX, UINT64_MAX - delta) ==
+               (delta > 2 ? UINT64_MAX - delta : UINT64_MAX));
+    }
+    assert(MLEnhancementStableBudgetMs(UINT64_MAX, 0) == 0);
+    assert(MLEnhancementStableBudgetMs(0, UINT64_MAX) == UINT64_MAX);
+    assert(!MLEnhancementNeedsSourceProgress(0, 7, false));
+    assert(!MLEnhancementNeedsSourceProgress(7, 7, false));
+    assert(!MLEnhancementNeedsSourceProgress(7, 8, true));
+    assert(MLEnhancementNeedsSourceProgress(7, 8, false));
     assert(MLEnhancementOverloadStrikes(0,true,4,5)==0);
     // Missing the publish deadline alone is a late publish, not an overrun: the
     // measured engine costs 1.6x-3.7x a source frame, so striking 1x-2x opens the
@@ -198,9 +279,10 @@ int main(void) {
     return 0;
 }
 '''
-def replay(header, processing_header=enhancement_header, observations_header=actual_header):
+def replay(header, processing_header=enhancement_header, observations_header=actual_header, window=window_policy):
     with tempfile.TemporaryDirectory(prefix='ml-present-') as d:
         p = Path(d)
+        (p/'Window.h').write_text(window)
         (p/'EnhancedPresentationPolicy.h').write_text(header)
         (p/'EnhancementProcessingPolicy.h').write_text(processing_header)
         (p/'ActualPresentationMetrics.h').write_text(observations_header)
@@ -223,6 +305,10 @@ for name, before, after in mutations:
     assert header.count(before) == 1, name
     assert replay(header.replace(before,after)) != 0, name + ' survived'
 enhancement_mutations = [
+    ('unsigned-budget-drop', 'candidate > current ? candidate - current : current - candidate', 'candidate - current'),
+    ('two-ms-changes-budget', 'delta > 2 ? candidate', 'delta >= 2 ? candidate'),
+    ('wait-again-after-replacement', 'waitingSequence != sequence;', 'waitingSequence == sequence;'),
+    ('bypass-midpoint', 'return !midpoint && waitingSequence', 'return (midpoint || !midpoint) && waitingSequence'),
     ('ignore-probe-compute-cost', 'elapsedMs * 8', 'elapsedMs * 0'),
     ('stop-growing-probe-backoff', 'previousMs * 2', 'previousMs'),
     ('deadline-equality-resets-overload', 'elapsedMs / budgetMs >= 2', 'elapsedMs / budgetMs > 2'),
@@ -249,6 +335,26 @@ enhancement_mutations = [
 for name, before, after in enhancement_mutations:
     assert enhancement_header.count(before) == 1, name
     assert replay(header, enhancement_header.replace(before, after)) != 0, name + ' survived'
+window_mutations = [
+    ('assume-one-second', '1000.0 / (double)(endMs - startMs)', '1.0'),
+    ('count-partial', 'endMs - startMs >= 1000', 'endMs - startMs >= 999'),
+    ('warn-on-fragment', 'endMs - window.measurementStartTimestamp >= 1000',
+     'endMs - window.measurementStartTimestamp >= 999'),
+    ('ignore-bytes', 'window->receivedBytes > 0', 'false'),
+    ('gap-continues-streak', 'previous.lastUpdatedTimestamp == startMs', 'previous.lastUpdatedTimestamp <= startMs'),
+    ('midpoint-hides-stall', '&& !window->renderedFrames', '&& !window->renderedFrames && !window->interpolatedFrames'),
+    ('stale-window', 'nowMs - endMs <= 1500', 'nowMs - endMs <= 1501'),
+    ('double-report', 'window.lastUpdatedTimestamp <= lastEndMs', 'window.lastUpdatedTimestamp < lastEndMs'),
+    ('miss-new-streak', 'window.stallStartMs >= lastEndMs', 'window.stallStartMs > lastEndMs'),
+    ('warn-first', 'windows < 2', 'windows < 1'),
+    ('miss-threshold', 'windows / 4 > seen / 4', 'windows % 4 == 0'),
+    ('count-duplicate', '!distance || distance > INT32_MAX', 'distance > INT32_MAX'),
+    ('count-backwards', '!distance || distance > INT32_MAX', '!distance'),
+    ('skip-wrap', 'if (!distance ||', 'if (number < *previous || !distance ||'),
+]
+for name, before, after in window_mutations:
+    assert window_policy.count(before) == 1, name
+    assert replay(header, window=window_policy.replace(before, after)) != 0, name + ' survived'
 actual_mutations = [
     ('old-drawable-enters-new-session', 'generation != state->generation', 'generation > state->generation'),
     ('zero-time-counts-as-presented', 'if (time == 0.0)', 'if (time < 0.0)'),
@@ -269,7 +375,14 @@ draw = section('- (void)drawInMTKView:', '- (void)start\n')
 stage = section('- (BOOL)stageInterpolatedFrameFromPreviousSource:', '- (BOOL)presentationCadenceForInterpolationHold:')
 callback = section('static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,\n', '- (void)stop\n')
 decode_start = source.rindex('- (void)handleDecompressionOutput:')
-decode = source[decode_start:source.index('- (BOOL)createDecompressionSession', decode_start)]
+decode = source[decode_start:source.index('- (VTDecompressionSessionRef)createDecompressionSessionForDescription:', decode_start)]
+assert '_interpolationStagingBudgetMs = MLEnhancementStableBudgetMs(' in decode
+assert draw.index('MLEnhancementNeedsSourceProgress(') < draw.index('if (prioritizeSource &&') < draw.index('copyFrameUsingFrameProcessorIfNeeded:')
+assert draw.index('enhancementProcessingPending = YES;') < draw.index('_submitProgress.sourceBypasses++') < draw.index('copyFrameUsingFrameProcessorIfNeeded:')
+assert draw.index('if (waitForEnhancedOutput)') < draw.index('_waitingForEnhancedSourceSequence = frameSequence;') < draw.index('if (drawable == nil)')
+assert draw.index('[commandBuffer commit];') < draw.index('_lastPresentedFrameSequence = frameSequence;') < draw.index('_waitingForEnhancedSourceSequence = 0;')
+assert draw.count('_waitingForEnhancedSourceSequence = 0;') == 1
+assert '_waitingForEnhancedSourceSequence = 0;' in section('- (void)clearCurrentFrame', '- (VideoStats)videoStats')
 assert draw.index('MLPresentationNeedsDraw(') < draw.index('copyFrameUsingFrameProcessorIfNeeded:'), 'duplicate SR work'
 assert 'MLPresentationNeedsDraw(' in callback and 'if (shouldRetryEnhancedFrame)' in callback, 'refresh retry disconnected'
 assert stage.index('MLEnhancementMayPublish(') < stage.index('_pendingInterpolatedFrame = interpolatedFrame;'), 'stale publication'
@@ -355,6 +468,23 @@ if native_toolchain is None:
     print('SKIP native async lifecycle harness: Apple toolchain unavailable')
 else:
     native_clang, native_sdk = native_toolchain
+    pacer = (ROOT/'Limelight/Stream/MLFramePacer.m').read_text()
+    pacer_header = (ROOT/'Limelight/Stream/MLFramePacer.h').read_text()
+    lifetime = (ROOT/'scripts/fixtures/frame-pacer-lifetime.m').read_text()
+    drop = '[queue removeObjectAtIndex:0];'
+    assert pacer.count(drop) == 1
+    with tempfile.TemporaryDirectory(prefix='ml-pacer-') as work:
+        p = Path(work)
+        (p/'MLFramePacer.h').write_text(pacer_header)
+        (p/'probe.m').write_text(lifetime)
+        for implementation, expected in [(pacer, 0), (pacer.replace(drop,
+                'CVPixelBufferRelease(queue.firstObject.pixelBuffer); ' + drop), 41)]:
+            (p/'MLFramePacer.m').write_text(implementation)
+            subprocess.run([native_clang, '-isysroot', native_sdk, '-fobjc-arc', '-Wall', '-Werror',
+                            '-framework', 'Foundation', '-framework', 'CoreVideo', str(p/'probe.m'),
+                            str(p/'MLFramePacer.m'), '-o', str(p/'probe')], check=True)
+            assert subprocess.run([str(p/'probe')], timeout=15).returncode == expected, 'pixel buffer ownership'
+        print('ok: 30 real pixel buffers, 14 reentrant releases, stop before/during delivery, duplicate release rejected')
     queue_methods = section('- (int)desiredPendingFramesForDisplayRefreshRate:', '- (BOOL)setupMetalRenderer {')
     assert draw.index('[self updateEnhancedQueueDepthIfNeeded]') < draw.index('dispatch_semaphore_t inflightSemaphore'), 'queue update races its own submission'
     assert 'setupMetalRenderer' not in callback, 'refresh callback asynchronously rebuilds presentation'
@@ -506,4 +636,4 @@ if native_toolchain is not None:
 spec=importlib.util.spec_from_file_location('vt_hardware_probe', ROOT/'scripts/vt-enhancement-probe.py')
 vt_probe=importlib.util.module_from_spec(spec);spec.loader.exec_module(vt_probe)
 assert vt_probe.self_test()==0
-print(f'ok: presentation + asynchronous enhancement replay, {len(mutations)+len(enhancement_mutations)+len(actual_mutations)} policy mutations caught, renderer wiring checks, 3 cache anchors')
+print(f'ok: presentation + asynchronous enhancement replay, {len(mutations)+len(enhancement_mutations)+len(window_mutations)+len(actual_mutations)} policy mutations caught, renderer wiring checks, 3 cache anchors')

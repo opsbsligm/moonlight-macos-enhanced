@@ -121,7 +121,9 @@ def charge_block(text):
     """
     start = text.index(KIND + " scalerKindForPresent = " + KIND + "None;")
     gate = text.index("if (scalingEvidence.reachedDisplay) {", start)
-    return text[start:gate] + brace_span(text, gate)
+    decision_end = text.index(";", text.index("MLHardwareScaledEvidenceForPresentedFrame(", start)) + 1
+    assert decision_end < text.index("[commandBuffer commit];", decision_end) < gate
+    return text[start:decision_end] + chr(10) + brace_span(text, text.rindex(chr(10), 0, gate) + 1)
 
 
 def method_definition(text, signature):
@@ -416,10 +418,14 @@ def main():
         renderer, re.S | re.M)
     check(closed is not None, "the measurement window still closes and reports")
     window = closed.group(1) if closed else ""
-    check("scaledFps = (float)self->_activeWndVideoStats.scaledFrames;" in window,
+    check("completedStats = self->_activeWndVideoStats;" in window and
+          "MLFinishVideoWindow(&completedStats, now, self.completedVideoStats);" in window,
+          "the window publishes rates from the captured counts before resetting")
+    rates = brace_span(header, header.index("static inline void MLFinishVideoWindow("))
+    check("scaledFps = (float)(window->scaledFrames * perSecond);" in rates,
           "the closed window reports the scaled tally as a rate")
-    check("scaledFps = (float)self->_activeWndVideoStats.renderedFrames" not in window
-          and "scaledFps = (float)self->_activeWndVideoStats.interpolatedFrames" not in window,
+    check("scaledFps = (float)(window->renderedFrames" not in rates
+          and "scaledFps = (float)(window->interpolatedFrames" not in rates,
           "the scaled rate is not another counter wearing its name")
     check("memset(&self->_activeWndVideoStats, 0, sizeof(VideoStats));" in window,
           "the whole struct is zeroed, so the tally resets with the window it reports")
@@ -531,11 +537,11 @@ def main():
     run_compiled("counts without recording the size", kinds, evidence, decider, forgotten, helper, cc, sdk,
                  {"metalfx": (60, 0, 0), "video-toolbox": (60, 0, 0)})
 
-    lying = window.replace("scaledFps = (float)self->_activeWndVideoStats.scaledFrames;",
-                           "scaledFps = (float)self->_activeWndVideoStats.renderedFrames;")
-    check(lying != window,
+    lying = rates.replace("scaledFps = (float)(window->scaledFrames * perSecond);",
+                           "scaledFps = (float)(window->renderedFrames * perSecond);")
+    check(lying != rates,
           "the mutation that reports the source rate as scaling has to be a real edit")
-    check("scaledFps = (float)self->_activeWndVideoStats.scaledFrames;" not in lying,
+    check("scaledFps = (float)(window->scaledFrames * perSecond);" not in lying,
           "the window assertion fails when the rate is copied from another counter")
 
     mute = overlay.replace("if (scaledFps > 0.05f && stats.scaledOutputWidth > 0", "if (YES")

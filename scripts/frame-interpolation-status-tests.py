@@ -72,7 +72,12 @@ STAGING = ("- (BOOL)stageInterpolatedFrameFromPreviousSource:"
 # a format string, and the transient one is the only reason handed to the logger as a
 # literal rather than through a variable.
 WARMUP_MARK = "_frameInterpolationWarmupInFlight"
-WAITING_SHAPE = r'reason:(@"[^"]*")\];[^@]{0,90}\[self requestEnhancedDraw\]'
+WAITING_SHAPE = (
+    r'report:MLVideoFrameInterpolationReportWaitingForSourceFrame\s+'
+    r'reason:(@"[^"]*")\];\s*\}\s*\}\s*'
+    r'if \(previousInterpolationSourceFrame\) CVBufferRelease\(previousInterpolationSourceFrame\);\s*'
+    r'\[self requestEnhancedDrawForGeneration:frameContext->presentationGeneration\];'
+)
 
 HEAD = "#import <Foundation/Foundation.h>\n"
 # Lifting a method out of a file also lifts it out of that file's imports, so anything

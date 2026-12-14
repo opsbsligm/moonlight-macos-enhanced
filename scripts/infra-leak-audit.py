@@ -76,6 +76,12 @@ def walk_files(root):
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
         for name in sorted(filenames):
+            if name == ".git":
+                # A git worktree checks out a one-line `gitdir:` pointer file
+                # here instead of a directory; it names the host path, not repo
+                # content the mirror ships. A plain clone has a `.git` directory,
+                # already pruned from dirnames above.
+                continue
             path = os.path.join(dirpath, name)
             yield os.path.relpath(path, root)
 

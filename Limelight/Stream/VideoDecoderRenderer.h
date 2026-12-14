@@ -7,6 +7,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#include <stdbool.h>
 
 #import "StreamConfiguration.h"
 
@@ -14,7 +15,7 @@
 
 typedef struct {
   uint32_t receivedFrames;
-  uint32_t decodedFrames;
+  uint32_t decodedFrames;  // Accepted decode submissions, including asynchronous ones.
   uint32_t renderedFrames;
   uint32_t totalFrames;
   uint32_t networkDroppedFrames;
@@ -45,22 +46,13 @@ typedef struct {
   // Rolling 1% low FPS derived from recent rendered frame intervals.
   float renderedFpsOnePercentLow;
 
-  // Frames the frame interpolator produced and drew during this measurement
-  // window. It counts pixels that reached the display, not attempts: a window
-  // that reads zero is a window where interpolation made nothing, which is a
-  // different answer from interpolation being switched off, and the difference
-  // is the only way to tell whether the feature does anything at all.
+  // Interpolated submissions. Actual display is observed by the drawable handler.
   uint32_t interpolatedFrames;
 
   // interpolatedFrames as a rate over the window that just closed.
   float interpolatedFps;
 
-  // Frames a hardware scaler resampled and drew during this measurement window.
-  // It counts pixels that reached the display, not a scaler being selected: the
-  // renderer can name the engine it chose and still have that engine make nothing,
-  // and a player who picked a hardware scaler can only tell the two apart if the
-  // frames it produced are tallied where they are drawn. Interpolation is counted
-  // separately, so a doubled stream that is also scaled reads on both lines.
+  // Hardware-scaled submissions can also be interpolated.
   uint32_t scaledFrames;
 
   // scaledFrames as a rate over the window that just closed.
@@ -71,7 +63,58 @@ typedef struct {
   // part of the answer that a count cannot give: 0 means no scaler ran.
   uint32_t scaledOutputWidth;
   uint32_t scaledOutputHeight;
+
+  // Count closed receive windows even if the main-thread timer misses a tick.
+  uint32_t noDecodeWindows;
+  uint32_t noSourceSubmitWindows;
+  uint64_t stallStartMs;
 } VideoStats;
+
+// Ignore duplicates and out-of-order frames. Unsigned forward distance also
+// covers a wrap from UINT32_MAX to zero.
+static inline uint32_t MLVideoFrameGap(uint32_t *previous, uint32_t number) {
+    uint32_t distance = number - *previous;
+    if (!distance || distance > INT32_MAX) return 0;
+    *previous = number;
+    return distance - 1;
+}
+
+static inline void MLFinishVideoWindow(VideoStats *window, uint64_t endMs, VideoStats previous) {
+    uint64_t startMs = window->measurementStartTimestamp;
+    double perSecond = endMs > startMs ? 1000.0 / (double)(endMs - startMs) : 0.0;
+    window->lastUpdatedTimestamp = endMs;
+    window->totalFps = (float)(window->totalFrames * perSecond);
+    window->receivedFps = (float)(window->receivedFrames * perSecond);
+    window->decodedFps = (float)(window->decodedFrames * perSecond);
+    window->renderedFps = (float)(window->renderedFrames * perSecond);
+    window->interpolatedFps = (float)(window->interpolatedFrames * perSecond);
+    window->scaledFps = (float)(window->scaledFrames * perSecond);
+
+    bool adjacent = previous.lastUpdatedTimestamp == startMs && startMs != 0;
+    bool complete = endMs > startMs && endMs - startMs >= 1000;
+    bool hasPayload = complete && (window->receivedFrames > 0 || window->receivedBytes > 0);
+    window->noDecodeWindows = hasPayload && !window->decodedFrames
+        ? 1 + (adjacent ? previous.noDecodeWindows : 0) : 0;
+    window->noSourceSubmitWindows = hasPayload && window->decodedFrames && !window->renderedFrames
+        ? 1 + (adjacent ? previous.noSourceSubmitWindows : 0) : 0;
+    uint32_t streak = window->noDecodeWindows + window->noSourceSubmitWindows;
+    window->stallStartMs = streak > 1 ? previous.stallStartMs : (streak ? startMs : 0);
+}
+
+static inline bool MLVideoWindowIsFresh(VideoStats window, uint64_t nowMs) {
+    uint64_t endMs = window.lastUpdatedTimestamp;
+    return endMs > window.measurementStartTimestamp && endMs - window.measurementStartTimestamp >= 1000 &&
+           nowMs >= endMs && nowMs - endMs <= 1500;
+}
+
+// A timer may visit window 1 and then window 3. Report the threshold crossing
+// once even if it missed the exact boundary. A recovered streak starts over.
+static inline bool MLVideoWindowShouldWarn(VideoStats window, uint64_t lastEndMs,
+                                           uint32_t windows, uint32_t seen) {
+    if (window.lastUpdatedTimestamp <= lastEndMs || windows < 2) return false;
+    if (window.stallStartMs >= lastEndMs) seen = 0;
+    return seen < 2 || windows / 4 > seen / 4;
+}
 
 @interface VideoDecoderRenderer : NSObject
 
@@ -79,7 +122,9 @@ typedef struct {
 
 @property(nonatomic, readonly) VideoStats videoStats;
 /// Last closed receive window. Per-frame decode and render updates cannot refresh it.
-@property(atomic, readonly) VideoStats completedVideoStats;
+/// Accessors are both user-defined under _statsLock, so the attribute is
+/// declaration-consistency only (no codegen); kept nonatomic to match the .m extension.
+@property(nonatomic, readonly) VideoStats completedVideoStats;
 /// Independent Metal drawable observations; available=NO means no fresh measured FPS.
 /// Present wait is client submission-to-display time, not input-to-photon latency.
 - (NSDictionary<NSString *, NSNumber *> *)actualPresentationMetrics;
@@ -95,7 +140,8 @@ typedef struct {
 - (id)initWithView:(OSView *)view;
 
 - (void)prewarmPresentationForStreamConfig:(StreamConfiguration *)streamConfig;
-- (void)setupWithVideoFormat:(int)videoFormat
+/// Returns NO if activation failed or the stream was retired during setup.
+- (BOOL)setupWithVideoFormat:(int)videoFormat
                    frameRate:(int)frameRate
                upscalingMode:(int)upscalingMode
                 streamConfig:(StreamConfiguration *)streamConfig;

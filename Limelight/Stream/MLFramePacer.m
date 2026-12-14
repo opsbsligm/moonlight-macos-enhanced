@@ -7,27 +7,7 @@
 //  Licensed under GPL-3.0.
 //
 
-// Standalone microsecond clock for environments (e.g. CI static analyzer) where
-// moonlight-common-c's LiGetMicroseconds() is not available during pure-SDK
-// type-checking. Uses mach_absolute_time for high-resolution monotonic time.
-#import <mach/mach_time.h>
-static uint64_t ml_pacer_get_microseconds(void) {
-    static mach_timebase_info_data_t timebase = {0};
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        mach_timebase_info(&timebase);
-    });
-    uint64_t raw = mach_absolute_time();
-    uint64_t nanos = raw * timebase.numer / timebase.denom;
-    return nanos / 1000;
-}
-
-
-
 #import "MLFramePacer.h"
-
-// Queue depth history window: 500ms of entries.
-
 
 @interface MLFramePacer ()
 {
@@ -58,23 +38,26 @@ static uint64_t ml_pacer_get_microseconds(void) {
     MLPacedFrame *_deferredFreeFrame;
     
     __weak id<MLFramePacerDelegate> _delegate;
-    VideoStats *_videoStats; // weak reference to renderer's stats
 }
+// Transfer any displaced frame to the caller until it has unlocked the queues.
+- (MLPacedFrame *)enqueueFrame:(MLPacedFrame *)frame
+                       inQueue:(NSMutableArray<MLPacedFrame *> *)queue NS_RETURNS_RETAINED;
 @end
 
 @implementation MLFramePacer
 
-@synthesize pacingQueueDepth = _pacingQueueDepth;
-@synthesize renderQueueDepth = _renderQueueDepth;
+// The two diagnostic getters read the live queue count, never a stored value,
+// so there is no backing ivar: @synthesize would declare one that -Wall then
+// reports as unused. pacerDroppedFrames does store a value its getter reads.
+@dynamic pacingQueueDepth;
+@dynamic renderQueueDepth;
 @synthesize pacerDroppedFrames = _pacerDroppedFrames;
 
 - (instancetype)initWithDelegate:(id<MLFramePacerDelegate>)delegate
-                      videoStats:(VideoStats *)videoStats
 {
     self = [super init];
     if (self) {
         _delegate = delegate;
-        _videoStats = videoStats;
         _pacingQueue = [[NSMutableArray alloc] initWithCapacity:MLPacerMaxQueuedFrames + 1];
         _renderQueue = [[NSMutableArray alloc] initWithCapacity:MLPacerMaxQueuedFrames + 1];
         _pacingQueueHistory = [[NSMutableArray alloc] init];
@@ -87,7 +70,7 @@ static uint64_t ml_pacer_get_microseconds(void) {
         _maxVideoFps = 0;
         _displayFps = 0;
         _enablePacing = NO;
-        _historyWindowCount = 0;
+        _historyWindowCount = 1;
     }
     return self;
 }
@@ -96,12 +79,14 @@ static uint64_t ml_pacer_get_microseconds(void) {
                        displayFps:(int)displayFps
                      enablePacing:(BOOL)enablePacing
 {
+    [_lock lock];
     _maxVideoFps = maxVideoFps;
     _displayFps = displayFps;
     _enablePacing = enablePacing;
     
     // History window = 500ms
     _historyWindowCount = (NSUInteger)MAX(displayFps / 2, 1);
+    [_lock unlock];
     
     if (enablePacing) {
         NSLog(@"[pacer] Frame pacing: target %d Hz with %d FPS stream", displayFps, maxVideoFps);
@@ -119,8 +104,6 @@ static uint64_t ml_pacer_get_microseconds(void) {
               frameNumber:(uint32_t)frameNumber
             isInterpolated:(BOOL)isInterpolated
 {
-    if (_stopping) return;
-    
     MLPacedFrame *frame = [[MLPacedFrame alloc] init];
     frame.pixelBuffer = CVPixelBufferRetain(pixelBuffer);
     frame.enqueueTimeUs = enqueueTimeUs;
@@ -130,83 +113,60 @@ static uint64_t ml_pacer_get_microseconds(void) {
     frame.isInterpolated = isInterpolated;
     
     [_lock lock];
-    
-    if (_enablePacing) {
-        // Drop oldest frame if pacing queue is full
-        [self dropFrameForEnqueue:_pacingQueue];
-        [_pacingQueue addObject:frame];
+    if (_stopping) {
         [_lock unlock];
-        [_pacingQueueNotEmpty signal];
-    } else {
-        // Bypass pacing: place directly on render queue
-        [self dropFrameForEnqueue:_renderQueue];
-        [_renderQueue addObject:frame];
-        [_lock unlock];
-        [_renderQueueNotEmpty signal];
+        return;
     }
+    BOOL pacing = _enablePacing;
+    __attribute__((objc_precise_lifetime)) MLPacedFrame *dropped =
+        [self enqueueFrame:frame inQueue:pacing ? _pacingQueue : _renderQueue];
+    [_lock unlock];
+    if (dropped) [_delegate pacerDidDropFrame];
+    NSCondition *condition = pacing ? _pacingQueueNotEmpty : _renderQueueNotEmpty;
+    [condition signal];
+}
+
+// Caller holds _lock. MLPacedFrame owns the single retain from submitPixelBuffer.
+- (MLPacedFrame *)enqueueFrame:(MLPacedFrame *)frame inQueue:(NSMutableArray<MLPacedFrame *> *)queue
+{
+    MLPacedFrame *dropped = nil;
+    if (queue.count >= MLPacerMaxQueuedFrames) {
+        dropped = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        _pacerDroppedFrames++;
+    }
+    [queue addObject:frame];
+    return dropped;
 }
 
 - (void)signalVsync
 {
-    if (_stopping || !_enablePacing) return;
-    
     [_lock lock];
-    
-    if (_maxVideoFps == 0) {
+    if (_stopping || !_enablePacing || !_maxVideoFps || !_pacingQueue.count) {
         [_lock unlock];
         return;
     }
-    
-    // Adaptive frame dropping based on pacing queue history
-    int frameDropTarget = 1;
-    
-    if (_maxVideoFps >= _displayFps && _displayFps > 0) {
-        // Keep pacing queue at 1 frame when stream fps >= display refresh.
-        // The old frameDropTarget=3 accumulated ~33ms delay (3 frames at 90fps)
-        // and was the root cause of the 29ms queue bottleneck.
-        frameDropTarget = 1;
-    }
-    
-    // Drop excess frames from pacing queue
-    while (_pacingQueue.count > frameDropTarget) {
-        MLPacedFrame *dropped = _pacingQueue.firstObject;
-        [_pacingQueue removeObjectAtIndex:0];
-        [_lock unlock];
-        _pacerDroppedFrames++;
-        if (_videoStats) _videoStats->pacerDroppedFrames++;
-        if (dropped.pixelBuffer) CVPixelBufferRelease(dropped.pixelBuffer);
-        [_lock lock];
-    }
-    
-    if (_pacingQueue.count == 0) {
-        // Wait briefly for a frame, or bail
-        [_lock unlock];
-        return;
-    }
-    
-    // Promote the first pacing frame to render queue
-    MLPacedFrame *frame = _pacingQueue.firstObject;
-    [_pacingQueue removeObjectAtIndex:0];
-    [self enqueueFrameForRendering:frame];
-    // lock is unlocked by enqueueFrameForRendering
-}
 
-- (void)enqueueFrameForRendering:(MLPacedFrame *)frame
-{
-    [self dropFrameForEnqueue:_renderQueue];
-    [_renderQueue addObject:frame];
+    // Promote only the newest frame on this refresh.
+    // The last CVPixelBufferRelease can invoke an arbitrary client callback.
+    __attribute__((objc_precise_lifetime)) NSArray<MLPacedFrame *> *batch = [_pacingQueue copy];
+    NSUInteger drops = batch.count - 1;
+    _pacerDroppedFrames += (uint32_t)drops;
+    [_pacingQueue removeAllObjects];
+    __attribute__((objc_precise_lifetime)) MLPacedFrame *evicted =
+        [self enqueueFrame:batch.lastObject inQueue:_renderQueue];
+    if (evicted) drops++;
     [_lock unlock];
+    for (NSUInteger i = 0; i < drops; i++) [_delegate pacerDidDropFrame];
     [_renderQueueNotEmpty signal];
 }
 
 - (void)renderOnMainThread
 {
-    if (_stopping) return;
-    
     MLPacedFrame *frame = nil;
     
     [_lock lock];
-    if (_renderQueue.count > 0) {
+    if (!_stopping && _renderQueue.count > 0) {
         frame = _renderQueue.firstObject;
         [_renderQueue removeObjectAtIndex:0];
     }
@@ -219,92 +179,56 @@ static uint64_t ml_pacer_get_microseconds(void) {
 
 - (void)renderPacedFrame:(MLPacedFrame *)frame
 {
-    uint64_t beforeRender = ml_pacer_get_microseconds();
-    
-    // Track pacer queue time
-    if (frame.enqueueTimeUs != 0 && beforeRender >= frame.enqueueTimeUs) {
-        if (_videoStats) _videoStats->totalPacerTime += beforeRender - frame.enqueueTimeUs;
-    }
-    
-    // Render via delegate
-    [_delegate pacerRenderFrame:frame.pixelBuffer
-                   enqueueTimeUs:frame.enqueueTimeUs
-                     interpolated:frame.isInterpolated];
-    
-    uint64_t afterRender = ml_pacer_get_microseconds();
-    if (_videoStats) {
-        _videoStats->totalRenderTime += afterRender - beforeRender;
-        _videoStats->renderedFrames++;
-    }
-    
-    // Deferred free: keep one frame alive for GPU to finish reading
-    if (_deferredFreeFrame) {
-        if (_deferredFreeFrame.pixelBuffer) CVPixelBufferRelease(_deferredFreeFrame.pixelBuffer);
-    }
-    _deferredFreeFrame = frame; // transfer ownership, old one is released
-    
-    // Adaptive render queue drop
+    // A stop between dequeue and admission cancels the callback. Once admitted,
+    // the callback may itself call stop and must never run under the queue lock.
     [_lock lock];
-    int frameDropTarget;
+    id<MLFramePacerDelegate> delegate = _stopping ? nil : _delegate;
+    [_lock unlock];
+    if (!delegate) return;
+    [delegate pacerRenderFrame:frame.pixelBuffer
+                 enqueueTimeUs:frame.enqueueTimeUs
+                  interpolated:frame.isInterpolated];
+
+    [_lock lock];
+    if (_stopping) {
+        [_lock unlock];
+        return;
+    }
+    __attribute__((objc_precise_lifetime, unused)) MLPacedFrame *previous = _deferredFreeFrame;
+    _deferredFreeFrame = frame;
+    NSUInteger frameDropTarget;
     // Keep render queue minimal: 0 frames normally, 1 for high-fps streams
     // to avoid pipeline stalls without adding noticeable latency.
     frameDropTarget = 0;
     if (_maxVideoFps > 60 && _displayFps > 0) {
         frameDropTarget = 1;
     }
-    if (_renderQueueHistory.count == _historyWindowCount) {
+    while (_renderQueueHistory.count >= _historyWindowCount) {
         [_renderQueueHistory removeObjectAtIndex:0];
     }
     [_renderQueueHistory addObject:@(_renderQueue.count)];
     
-    while (_renderQueue.count > frameDropTarget) {
-        MLPacedFrame *dropped = _renderQueue.firstObject;
-        [_renderQueue removeObjectAtIndex:0];
-        [_lock unlock];
-        _pacerDroppedFrames++;
-        if (_videoStats) _videoStats->pacerDroppedFrames++;
-        if (dropped.pixelBuffer) CVPixelBufferRelease(dropped.pixelBuffer);
-        [_lock lock];
-    }
+    __attribute__((objc_precise_lifetime)) NSArray *batch =
+        _renderQueue.count > frameDropTarget ? [_renderQueue copy] : nil;
+    NSUInteger drops = batch ? batch.count - frameDropTarget : 0;
+    if (drops) [_renderQueue removeObjectsInRange:NSMakeRange(0, drops)];
+    _pacerDroppedFrames += (uint32_t)drops;
     [_lock unlock];
-}
-
-- (void)dropFrameForEnqueue:(NSMutableArray<MLPacedFrame *> *)queue
-{
-    if (queue.count >= MLPacerMaxQueuedFrames) {
-        MLPacedFrame *dropped = queue.firstObject;
-        [queue removeObjectAtIndex:0];
-        _pacerDroppedFrames++;
-        if (_videoStats) _videoStats->pacerDroppedFrames++;
-        if (dropped.pixelBuffer) CVPixelBufferRelease(dropped.pixelBuffer);
-    }
+    for (NSUInteger i = 0; i < drops; i++) [_delegate pacerDidDropFrame];
 }
 
 - (void)stop
 {
-    _stopping = YES;
     [_lock lock];
-    
-    // Clear pacing queue
-    for (MLPacedFrame *frame in _pacingQueue) {
-        if (frame.pixelBuffer) CVPixelBufferRelease(frame.pixelBuffer);
-    }
-    [_pacingQueue removeAllObjects];
-    
-    // Clear render queue
-    for (MLPacedFrame *frame in _renderQueue) {
-        if (frame.pixelBuffer) CVPixelBufferRelease(frame.pixelBuffer);
-    }
-    [_renderQueue removeAllObjects];
-    
-    // Release deferred free
-    if (_deferredFreeFrame) {
-        if (_deferredFreeFrame.pixelBuffer) CVPixelBufferRelease(_deferredFreeFrame.pixelBuffer);
-        _deferredFreeFrame = nil;
-    }
-    
+    _stopping = YES;
+    __attribute__((objc_precise_lifetime, unused)) NSArray *pacing = _pacingQueue;
+    __attribute__((objc_precise_lifetime, unused)) NSArray *render = _renderQueue;
+    __attribute__((objc_precise_lifetime, unused)) MLPacedFrame *previous = _deferredFreeFrame;
+    _pacingQueue = nil;
+    _renderQueue = nil;
+    _deferredFreeFrame = nil;
     [_lock unlock];
-    
+
     [_renderQueueNotEmpty broadcast];
     [_pacingQueueNotEmpty broadcast];
 }
@@ -327,7 +251,10 @@ static uint64_t ml_pacer_get_microseconds(void) {
 
 - (uint32_t)pacerDroppedFrames
 {
-    return _pacerDroppedFrames;
+    [_lock lock];
+    uint32_t count = _pacerDroppedFrames;
+    [_lock unlock];
+    return count;
 }
 
 - (void)dealloc

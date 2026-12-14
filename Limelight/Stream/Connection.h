@@ -91,6 +91,7 @@ typedef struct {
                       itemId:(uint64_t)itemId
                  contentHash:(uint64_t)contentHash;
 - (BOOL)getVideoDiagnosticSnapshot:(MLVideoDiagnosticSnapshot *)snapshot;
+- (void)logAudioProgress;
 - (void)notifyInputStreamReadyForMicrophoneControlIfNeeded;
 - (void)terminate;
 - (void)main;

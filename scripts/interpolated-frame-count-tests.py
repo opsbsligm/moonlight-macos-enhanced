@@ -287,9 +287,13 @@ def main():
                        renderer, re.S | re.M)
     check(closed is not None, "the measurement window still closes and reports")
     window = closed.group(1) if closed else ""
-    check("interpolatedFps = (float)self->_activeWndVideoStats.interpolatedFrames;" in window,
+    check("completedStats = self->_activeWndVideoStats;" in window and
+          "MLFinishVideoWindow(&completedStats, now, self.completedVideoStats);" in window,
+          "the window publishes rates from the captured counts before resetting")
+    rates = brace_span(header, header.index("static inline void MLFinishVideoWindow("))
+    check("interpolatedFps = (float)(window->interpolatedFrames * perSecond);" in rates,
           "the closed window reports the tally as a rate")
-    check("interpolatedFps = (float)self->_activeWndVideoStats.renderedFrames" not in window,
+    check("interpolatedFps = (float)(window->renderedFrames" not in rates,
           "the tally is not the source-frame rate wearing its name")
     check("memset(&self->_activeWndVideoStats, 0, sizeof(VideoStats));" in window,
           "the whole struct is zeroed, so the tally resets with the window it reports")
@@ -349,11 +353,11 @@ def main():
           "the mutation that never increments the tally has to be a real edit")
     run_mutation("never increments the tally", options, decider, silent, cc, sdk, (60, 0))
 
-    lying = window.replace("interpolatedFps = (float)self->_activeWndVideoStats.interpolatedFrames;",
-                           "interpolatedFps = (float)self->_activeWndVideoStats.renderedFrames;")
-    check(lying != window,
+    lying = rates.replace("interpolatedFps = (float)(window->interpolatedFrames * perSecond);",
+                           "interpolatedFps = (float)(window->renderedFrames * perSecond);")
+    check(lying != rates,
           "the mutation that reports the source rate as interpolation has to be a real edit")
-    check("interpolatedFps = (float)self->_activeWndVideoStats.interpolatedFrames;" not in lying,
+    check("interpolatedFps = (float)(window->interpolatedFrames * perSecond);" not in lying,
           "the window assertion fails when the rate is copied from the source counter")
 
     mute = overlay.replace("if (interpolatedFps > 0.05f) {", "if (YES) {")
