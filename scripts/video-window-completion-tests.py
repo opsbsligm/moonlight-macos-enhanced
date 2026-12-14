@@ -293,8 +293,10 @@ def main():
           "the closed window is published as the last-completed snapshot")
     check("memset(&self->_activeWndVideoStats, 0, sizeof(VideoStats));" in renderer,
           "the live window is fully zeroed on close, so a reset cannot carry a stale streak")
-    check("@property(atomic, readonly) VideoStats completedVideoStats;" in header,
-          "the completed-window snapshot is atomic, so the poller never reads half a window")
+    getter = brace_span(renderer, renderer.index("- (VideoStats)completedVideoStats"))
+    check("@property(nonatomic, readonly) VideoStats completedVideoStats;" in header
+          and "os_unfair_lock_lock(&_statsLock);" in getter,
+          "the completed-window snapshot is copied under _statsLock (the header keeps the matching nonatomic attribute), so the poller never reads half a window")
 
     # --- the diagnostics report the snapshot, gated and deduped ---------------
     check("VideoStats closed = renderer.completedVideoStats;" in diag,
