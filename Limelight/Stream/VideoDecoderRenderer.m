@@ -205,7 +205,10 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
 typedef struct MLDecodeFrameContext MLDecodeFrameContext;
 
 @interface VideoDecoderRenderer () <MTKViewDelegate>
-@property (atomic, readwrite) VideoStats completedVideoStats;
+// Both writers already hold _statsLock, so the setter only needs the
+// plain-assignment semantics a nonatomic declaration gives the synthesized one;
+// the atomic qualifier would pair it with the user-defined getter and warn.
+@property (nonatomic, readwrite) VideoStats completedVideoStats;
 @property (nonatomic) int frameRate;
 @property (nonatomic, strong) MLBandwidthTracker *bandwidthTracker;
 - (void)resetVideoParameterSetState;
