@@ -2051,9 +2051,9 @@ def main():
           "VideoDecoderRenderer *renderer = connection.renderer;" in scope_block,
           "requested video and renderer observations belong to the same connection")
     renderer = read("Limelight/Stream/VideoDecoderRenderer.m")
-    check(renderer.count("self.completedVideoStats =") == 2 and
-          "self.completedVideoStats = (VideoStats){0};" in renderer and
-          "self.completedVideoStats = completedStats;" in renderer and
+    check(renderer.count("_completedVideoStats =") == 2 and
+          "_completedVideoStats = (VideoStats){0};" in renderer and
+          "if (currentWindow) self->_completedVideoStats = completedStats;" in renderer and
           "VideoStats stats = renderer.completedVideoStats;" in scope_block and
           "state.videoMeasurementAgeMs = nowMs - stats.lastUpdatedTimestamp;" in scope_block,
           "only the closed window feeds receive rates, and setup clears it for the next stream")
