@@ -238,7 +238,9 @@ build-app:
     # verifies evp.h opens through both spellings.
     - zsh scripts/download-frameworks.sh
     - python3 scripts/ci/native-framework-sbom.py --verify moonlight-native-frameworks.cdx.json
-    - xcodebuild
+    # Run both transcript audits here. Raw compiler output (including possible
+    # build-phase environment exports) must not cross the job boundary.
+    - python3 -I -B scripts/ci/checked-build.py
         -project "$XCODE_PROJECT"
         -scheme "$XCODE_SCHEME"
         -configuration "$CONFIGURATION"
@@ -248,13 +250,11 @@ build-app:
         CODE_SIGNING_REQUIRED=NO
         BUILD_NUMBER="$BUILD_NUMBER_RESOLVED"
         ML_GIT_SHA="${GIT_SHA_RESOLVED:-unknown}"
-        clean build 2>&1 | tee build.log | xcpretty --report junit
+        clean build
   artifacts:
-    when: always
+    when: on_success
     paths:
       - $DERIVED_DATA_PATH/Build/Products/$CONFIGURATION/MoonlightEnhanced.app
-      - build.log
-      - build/reports/
     expire_in: 1 week
   rules: *pipeline_rules
 
@@ -323,9 +323,10 @@ audit:sources:
     - set -euo pipefail
     - app="$DERIVED_DATA_PATH/Build/Products/$CONFIGURATION/MoonlightEnhanced.app"
     - test -d "$app"
+    # build-app already ran these against the full transcript, before upload.
+    # Keep their independent fixtures and the linked-binary checks here.
     - python3 scripts/build-warning-audit.py --self-test
-    - python3 scripts/build-warning-audit.py --log build.log
-    - python3 scripts/source-membership-audit.py --build-log build.log
+    - python3 scripts/source-membership-audit.py --self-test
     - arch="$(uname -m)"
     - python3 scripts/compiled-source-audit.py "$app/Contents/MacOS/MoonlightEnhanced" --arch "$arch" --self-test
     - python3 scripts/compiled-source-audit.py "$app/Contents/MacOS/MoonlightEnhanced" --arch "$arch"

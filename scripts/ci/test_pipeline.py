@@ -252,9 +252,25 @@ class PipelineTests(Sandbox):
     def build_fixture(self, code=0, version_code=0, inventory_code=0):
         executable(self.root / "Limelight/build-number.sh",
                    "#!/bin/sh\nprintf '123\\n'\nexit %d\n" % version_code)
+        # Feed the compiler stub's output (including stderr) to both real audits.
+        for script in ("ci/checked-build.py", "build-warning-audit.py", "source-membership-audit.py"):
+            dest = self.root / "scripts" / script
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / "scripts" / script, dest)
+        project = self.root / "Moonlight.xcodeproj"
+        project.mkdir()
+        (project / "project.pbxproj").write_text("// fixture\n")
+        (self.root / "Limelight/Included.m").write_text("// fixture\n")
+        self.env["UNRELATED_CI_SETTING"] = "fixture-only"
         executable(self.bin / "xcodebuild",
-                   '#!/bin/sh\nprintf "%%s\\n" "$@" > build-arguments\nexit %d\n' % code)
-        executable(self.bin / "xcpretty", "#!/bin/sh\ncat\n")
+                   '#!/bin/sh\nprintf "%s\\n" "$@" > build-arguments\n'
+                   'test -z "${UNRELATED_CI_SETTING+x}" || exit 35\n'
+                   'printf "CompileC %s/Limelight/Included.m\\n" "$PWD"\n'
+                   'printf "fixture-private-output\\n" >&2\n'
+                   'if test -f with-warning; then\n'
+                   '  printf "%s/Limelight/Included.m:2:1: warning: fixture-private-output\\n" "$PWD" >&2\n'
+                   'fi\n'
+                   f'exit {code}\n')
         # The build step re-runs the dependency script to rebuild the gitignored
         # libs/ header links; the stub stands in for the real download and only
         # proves the step ran and produced a readable evp.h.
@@ -269,15 +285,47 @@ class PipelineTests(Sandbox):
         self.env.update(XCODE_PROJECT="Fixture.xcodeproj", XCODE_SCHEME="Fixture",
                         CONFIGURATION="Release", DERIVED_DATA_PATH="build/derivedData")
 
-    def test_failed_build_survives_tee_and_formatter(self):
+    def test_failed_build_keeps_exit_status_but_not_raw_output(self):
         self.build_fixture(code=42)
-        self.assertEqual(self.job("build-app").returncode, 42)
+        result = self.job("build-app")
+        self.assertEqual(result.returncode, 42)
+        self.assertNotIn("fixture-private-output", result.stdout)
+        self.assertFalse((self.root / "build.log").exists())
         self.assertEqual((self.root / "build-arguments").read_text().splitlines()[-2:],
                          ["clean", "build"])
 
     def test_successful_build_passes(self):
         self.build_fixture()
-        self.assertEqual(self.job("build-app").returncode, 0)
+        result = self.job("build-app")
+        self.assertEqual(result.returncode, 0)
+        self.assertNotIn("fixture-private-output", result.stdout)
+        self.assertIn("build-warning-audit.py: exit 0", result.stdout)
+        self.assertIn("source-membership-audit.py: exit 0", result.stdout)
+        self.assertIn("-hideShellScriptEnvironment",
+                      (self.root / "build-arguments").read_text().splitlines())
+        self.assertFalse((self.root / "build.log").exists())
+        artifacts = CI["build-app"]["artifacts"]
+        self.assertEqual(artifacts["when"], "on_success")
+        self.assertEqual(artifacts["paths"], [
+            "$DERIVED_DATA_PATH/Build/Products/$CONFIGURATION/MoonlightEnhanced.app"])
+        self.assertFalse(artifacts.get("untracked"))
+        self.assertNotIn("reports", artifacts)
+
+    def test_each_transcript_gate_still_blocks_the_app(self):
+        self.build_fixture()
+        marker = self.root / "with-warning"
+        marker.touch()
+        warned = self.job("build-app")
+        self.assertNotEqual(warned.returncode, 0)
+        self.assertIn("build-warning-audit.py: exit 1", warned.stdout)
+        self.assertIn("Limelight/Included.m:2", warned.stdout)
+        self.assertNotIn("fixture-private-output", warned.stdout)
+        marker.unlink()
+        (self.root / "Limelight/Missing.m").write_text("// not in the compiler transcript\n")
+        missing = self.job("build-app")
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("source-membership-audit.py: exit 1", missing.stdout)
+        self.assertIn("Limelight/Missing.m", missing.stdout)
 
     def test_build_rejects_changed_native_frameworks(self):
         self.build_fixture(inventory_code=1)

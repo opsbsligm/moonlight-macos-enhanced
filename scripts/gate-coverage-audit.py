@@ -68,7 +68,7 @@ NON_FAST = {
                   "same claim",
         "full_form": "uncovered on the source of truth: no analyze-configuration build "
                      "exists there, and the release path's warnings are covered by "
-                     "build-warning-audit.py, which is wired to build.log",
+                     "build-warning-audit.py, which reads the full transcript before artifact upload",
     },
     "launch-code-audit.py": {
         "class": "selftest",
