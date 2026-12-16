@@ -159,7 +159,8 @@ int main(int argc, const char *argv[]) {
             MLFinishVideoWindow(&w, 2000, (VideoStats){0});
             MLEmitClosedVideoStall(w);
             VideoStats next = {.measurementStartTimestamp = 2000, .receivedFrames = 2,
-                               .decodedFrames = 2, .interpolatedFrames = 2};
+                               .decodedFrames = 2, .interpolatedFrames = 2,
+                               .hasDecoderOutputCount = true, .decoderOutputFrames = 1};
             MLFinishVideoWindow(&next, 3150, w);
             MLEmitClosedVideoStall(next);
             VideoStats lost = {.measurementStartTimestamp = 3150, .receivedBytes = 512};
@@ -374,7 +375,9 @@ def io_contract(work):
     fields = {"window_ms", "stall_ms", "no_decode", "no_source_submit", "received",
               "decode_accepted", "source_submitted", "interpolated"}
     check(windows.returncode == 0 and len(rows) == 3 and
-          all(r["event"] == "video_stall_window" and set(r["data"]) == fields for r in rows) and
+          all(row["event"] == "video_stall_window" for row in rows) and
+          [set(row["data"]) for row in rows] == [fields, fields | {"vt_outputs"}, fields] and
+          rows[1]["data"]["vt_outputs"] == 1 and rows[1]["data"]["decode_accepted"] == 2 and
           [(r["data"]["no_decode"], r["data"]["no_source_submit"], r["data"]["stall_ms"])
            for r in rows] == [(0, 1, 1000), (0, 2, 2150), (1, 0, 1000)] and
           rows[1]["data"]["window_ms"] == 1150 and rows[1]["data"]["interpolated"] == 2,
@@ -432,8 +435,18 @@ def io_contract(work):
         if fixture == "torn":
             check(drive(work, fixture, "--batch").returncode == 0, "attempt appends to an interrupted log")
         check(target.read_bytes() == row + body, "an invalid snapshot is preserved: " + fixture)
+    limit = 16 * 1024 * 1024
+    bounded = directory / "bounded"
+    for remaining in (1, 0):
+        seed = b" " * (limit - remaining - len(row)) + row
+        bounded.write_bytes(seed)
+        result = drive(work, bounded.name, "--batch")
+        check(result.returncode == 0 and bounded.read_bytes() == seed,
+              "an append that would exceed the reader limit preserves the entire snapshot")
+        status(bounded.name, "ready", 0, len(seed), 1)
+    bounded.unlink()
     with (directory / "oversize").open("xb") as handle:
-        handle.truncate(16 * 1024 * 1024 + 1)
+        handle.truncate(limit + 1)
     rejected("oversize", "too_large")
 
     target = directory / "untouched"

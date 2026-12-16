@@ -20,10 +20,10 @@ python3 scripts/hardware-acceptance-check.py report.txt --expected-commit "$EXPE
 `decl.json` 里的 `report_sha256` 绑定报告原始 UTF-8 字节，换行符变化也会使声明失效。
 每项 `id` 只写一次；`observed` 必须是 JSON 布尔值 `true`，`note` 必须是非空文本。
 字符串 `"true"`、`"false"`、数字 `1` 和空备注都不算观察证据。不要复制上一轮的声明。
-七行全 PASS 时输出尾部打印 `hardware_validated=true`，否则为 `false`。
+七行全 PASS 时，文本摘要显示 `evidence_complete=true`。判读工具保留 `hardware_validated=false`，真机验收由用户另行确认。
 
 正式交付时，把**发布流水线实际构建的完整提交**（不是开发分支的简称，也不是报告自报的值）作为
-`--expected-commit` 传给生成模板和判读两步。报告与指定提交不符时，不生成可用模板，也不授予 PASS。
+`--expected-commit` 传给生成模板和判读两步。省略预期提交或报告与指定提交不符时，工具拒绝生成模板，也不授予 PASS。只读查看报告可以省略声明和预期提交。
 还可以同时传 `--expected-build "$EXPECTED_BUILD"` 约束构建号。构建号不能代替提交；两项只核对报告里的值，不代替签名、制品摘要、安装路径和实际版本核验。
 
 重复 JSON 字段、重复或未知条目、损坏的输入、重复的 `machine` 段均不会按“最后一项为准”处理。

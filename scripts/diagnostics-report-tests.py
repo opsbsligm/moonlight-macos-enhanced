@@ -1068,7 +1068,8 @@ int main(void) {
                             .decodedFrames = 36, .interpolatedFrames = 30};
         MLFinishVideoWindow(&firstWindow, 11000, (VideoStats){0});
         VideoStats secondWindow = {.measurementStartTimestamp = 11000, .receivedFrames = 36,
-                             .decodedFrames = 36, .interpolatedFrames = 30};
+                             .decodedFrames = 36, .interpolatedFrames = 30,
+                             .hasDecoderOutputCount = true, .decoderOutputFrames = 29};
         MLFinishVideoWindow(&secondWindow, 12150, firstWindow);
         NSString *stalled = closedReport(secondWindow, 13650);
         check([stalled containsString:@"ml.video.window.no_decode=0\n"] &&
@@ -1077,6 +1078,16 @@ int main(void) {
               [stalled containsString:@"ml.video.receive.fresh=yes"] &&
               [stalled containsString:@"last closed window (fresh): consecutive no-decode=0 no-source-submit=2 stall=2150ms"],
               "a source submission stall carries the closed streak and elapsed time");
+        check([stalled containsString:@"ml.video.window.vt_outputs=29\n"] &&
+              [stalled containsString:@"ml.video.window.interpolated=30\n"] &&
+              [stalled containsString:@"decode submissions=36 VT outputs=29 source submissions=0 interpolated submissions=30"],
+              "decoder outputs differ from accepted frames and interpolated submissions");
+        VideoStats noOutput = secondWindow;
+        noOutput.decoderOutputFrames = 0;
+        check([closedReport(noOutput, 12150) containsString:@"ml.video.window.vt_outputs=0\n"] &&
+              ![closedReport(firstWindow, 11000) containsString:@"ml.video.window.vt_outputs="] &&
+              [closedReport(firstWindow, 11000) containsString:@"VT outputs=unavailable"],
+              "unobservable decoder output is distinct from zero callbacks");
         NSString *closedDetail = closedReport(secondWindow, 13651);
         check([closedDetail containsString:@"last closed window (stale): consecutive no-decode=0 no-source-submit=2 stall=2150ms"] &&
               [closedDetail containsString:@"ml.video.receive.fresh=no"] &&
@@ -1782,7 +1793,9 @@ def acceptance_matrix(module, text):
         entry["note"] = ("harness statement: the report side of this row is what is under test, "
                          "not an observation of a host")
     try:
-        matrix = module.grade(text, declaration)
+        matrix = module.grade(text, declaration,
+                              expected_commit="a08fd2d3857f587709253271284cf874d61d1a51",
+                              expected_build="2051")
     except module.ReportError as error:
         return False, "the checker refused the acceptance-shaped report: %s" % error
     unexpected = [item for item in matrix["items"] if item["verdict"] != module.PASS]
@@ -2157,6 +2170,12 @@ def main():
                     r"\} else \{\s*MLMeasureClosedVideoWindow\(state, stats, LiGetMillis\(\)\);", scope_block),
           "only the closed window feeds receive rates, and setup clears it for the next stream")
     collector = window_probe_header()
+    check(re.search(r"progress = self->_submitProgress;[^{}]+?completedStats\.decoderOutputFrames = progress\.vtOutputs;\s*"
+                    r"self->_submitProgress = \(MLSubmitProgress\)\{0\};", renderer) and
+          "completedStats.hasDecoderOutputCount = rendererMode == MLActiveVideoRendererModeEnhanced ||" in renderer and
+          "state.decoderOutputFrames = stats.decoderOutputFrames;" in collector and
+          "state.interpolatedSubmissions = stats.interpolatedFrames;" in collector,
+          "the renderer closes decoder output and interpolation counters before resetting the window")
     check("state.videoMeasurementAgeMs = nowMs - stats.lastUpdatedTimestamp;" in collector and
           "state.videoNoDecodeWindows = stats.noDecodeWindows;" in collector and
           "state.videoNoSourceSubmitWindows = stats.noSourceSubmitWindows;" in collector and

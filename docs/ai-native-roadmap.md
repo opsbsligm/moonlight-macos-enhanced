@@ -24,7 +24,7 @@
 | `edge_controls_opened` / `edge_controls_closed` | 侧边控制栏开合 | `edge`、打开原因或关闭时的停留信息 |
 | `mouse_capture` | 鼠标捕获成功或失败 | `captured`、成功时的模式或失败时的原因 |
 | `stream_started` / `stream_stopped` | 串流开始/结束 | `host`、结束时的 `reason` 和 `stop_ms` |
-| `video_stall_window` | 同一串流的异常收帧窗口结算后 | `window_ms`、`no_decode`、`no_source_submit`、有依据时的 `stall_ms` 及 `received`、`decode_accepted`、`source_submitted`、`interpolated` 四个计数 |
+| `video_stall_window` | 同一串流的异常收帧窗口结算后 | `window_ms`、`no_decode`、`no_source_submit`、可测时的 `stall_ms`，以及 `received`、`decode_accepted`、`source_submitted`、`interpolated`。有解码回调观测时另含 `vt_outputs` |
 | `ai_cli` | 成功输出报告或已有事件快照后 | `command`、`bytes`（实际输出的 UTF-8 字节数） |
 | `diagnostics_report` | 报告成功拷贝到剪贴板 | `source`、`bytes`（UTF-8） |
 
@@ -46,7 +46,7 @@
   对已有文件，成功输出后另行追加本次调用的 `ai_cli` 记录；记录不在这次快照里。
   轮询摘要用 `status`，不要把 `events` 当成没有写入副作用的轮询接口。
 
-读快照上限为 16 MiB。无效 UTF-8、非 JSON 对象行或残缺尾行不按空流处理；不会自动删改日志。
+事件文件的读写上限为 16 MiB。若新增整条记录会超限，写入端会跳过该条，保留已有文件。轮换后会向新文件写入。无效 UTF-8、非 JSON 对象行或残缺尾行会使快照读取失败，工具保留原始日志。
 退出码 `0` 表示成功（含未建日志），`1` 表示读写或生成失败，`2` 表示参数缺失或不合法。
 消费前请核退出码，尤其是在接收端中途关闭输出管道时。
 

@@ -31,6 +31,8 @@ CGWindowListCopyWindowInfo 也只比对自己的 window number；而**未授予�
 
 `features` 中的 `last closed window` 和 `machine` 中的以下字段来自同一份已结算的窗口快照。首个完整窗口出现前不输出这些字段；缺失不代表 0。
 
+- `ml.video.frames.decoded` 统计解码器接受的提交。`ml.video.window.vt_outputs` 统计同一窗口内收到的有效 VideoToolbox 图像回调。兼容模式没有这一观测点，会省略该键。异步回调可能跨窗口，不能用两者相减计算丢帧数。
+- `ml.video.frames.rendered` 和 `ml.video.window.interpolated` 分别统计源帧与插帧的渲染提交。实际呈现要看 `ml.video.presentation` 的独立采样。若连续窗口有解码回调但源帧提交为零，应继续检查渲染队列和可用绘制目标。
 - `ml.video.window.no_decode`：有收帧或有效负载、但没有提交给解码器的连续完整窗口数。
 - `ml.video.window.no_source_submit`：有解码提交、但没有原始帧渲染提交的连续完整窗口数。插帧不能抵消这个计数，渲染提交也不等于屏幕实际显示。
 - `ml.video.window.stall_ms`：这一段同类连续异常从起始窗口到最后一次结算经过的毫秒数。窗口可能长于 1 秒，不能用窗口数乘 1000 推算。分型变化后重新计时。计数非零但起点为零、晚于窗口开始或与计数矛盾时，保留计数，省略时长键，人读段写 `stall=unavailable`。

@@ -63,7 +63,7 @@ NON_FAST = {
         "class": "selftest",
         "self_test": "--self-test",
         "reason": "its full form reads an analyze-configuration build transcript "
-                  "($RUNNER_TEMP/analyze.log on the mirror); the source of truth builds "
+                  "in memory on the mirror. The source of truth builds "
                   "one Release configuration, so the transcript-shaped rule is not the "
                   "same claim",
         "full_form": "uncovered on the source of truth: no analyze-configuration build "

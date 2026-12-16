@@ -35,9 +35,10 @@ zero and never a pass. `--self-test` exercises the CLI on synthetic reports and
 requires each weakened grader to fail for its specific defect, not a broken probe.
 
 Usage:
-  hardware-acceptance-check.py REPORT.txt [--declare DECL.json] [--json]
-                              [--expected-commit SHA] [--expected-build N]
-  hardware-acceptance-check.py REPORT.txt --emit-declaration > DECL.json
+  hardware-acceptance-check.py REPORT.txt [--json]
+  hardware-acceptance-check.py REPORT.txt --expected-commit SHA [--expected-build N]
+                              --declare DECL.json [--json]
+  hardware-acceptance-check.py REPORT.txt --expected-commit SHA --emit-declaration > DECL.json
   hardware-acceptance-check.py --self-test
 Grading exits 0 only for seven passes, 1 for missing or inconsistent evidence,
 2 for invocation errors or a file that cannot be read as a UTF-8 report.
@@ -404,6 +405,8 @@ def observations(declaration):
 
 
 def check_target(machine, expected_commit, expected_build):
+    if expected_commit is None:
+        raise ReportError("an independent --expected-commit is required for acceptance")
     if expected_commit is not None and machine.get("ml.build.git_commit") != expected_commit:
         raise ReportError("report does not belong to the expected commit")
     if expected_build is not None and machine.get("ml.build.number") != expected_build:
@@ -418,7 +421,6 @@ def valid_note(note):
 def grade(report_text, declaration, expected_commit=None, expected_build=None):
     """Verdicts per row. `declaration` may be None (nothing was declared by a person yet)."""
     machine = parse_machine(report_text)
-    check_target(machine, expected_commit, expected_build)
     bound, observed = observations(declaration)
     digest = report_sha256(report_text)
     verdicts = []
@@ -426,6 +428,8 @@ def grade(report_text, declaration, expected_commit=None, expected_build=None):
     # per-item loops below: an observer statement is a claim about a source tree, and the hash
     # that binds it to a report says nothing about which commit built the bytes in that report.
     identified, identity_reason = build_identity(machine)
+    if identified and (declaration is not None or expected_commit is not None or expected_build is not None):
+        check_target(machine, expected_commit, expected_build)
     for item in ITEMS:
         satisfied, reason = item["report"](machine)
         entry = observed.get(item["id"])
@@ -464,7 +468,7 @@ def render(matrix):
     counts = {verdict: sum(1 for i in matrix["items"] if i["verdict"] == verdict)
               for verdict in (PASS, UNKNOWN, FAIL)}
     lines.append("")
-    lines.append("pass %d, unknown %d, fail %d of %d rows -- hardware_validated=%s"
+    lines.append("pass %d, unknown %d, fail %d of %d rows -- evidence_complete=%s hardware_validated=false"
                  % (counts[PASS], counts[UNKNOWN], counts[FAIL], len(matrix["items"]),
                     "true" if counts[PASS] == len(matrix["items"]) else "false"))
     return "\n".join(lines)
@@ -613,7 +617,7 @@ def contract(tool, workdir, failures, label):
     full_path = write("full.json", json.dumps(golden_declaration(golden)))
 
     def grade_with(report_path, declare=None):
-        argv = [report_path]
+        argv = [report_path, "--expected-commit", "0123456789abcdef0123456789abcdef01234567"]
         if declare:
             argv += ["--declare", declare]
         matrix, raw = matrix_from(tool, argv)
@@ -758,6 +762,7 @@ MUTATIONS = (
 # The mutant must turn this particular denial into seven PASS rows on the
 # *same bytes*. A crashed or indiscriminately rejecting grader proves nothing.
 EVIDENCE_MUTATIONS = {
+    "unbound": ('if expected_commit is None:', 'if False:'),
     "revision": ('if expected_commit is not None and', 'if False and'),
     "build": ('if expected_build is not None and', 'if False and'),
     "newlines": ('encoding="utf-8", newline=""', 'encoding="utf-8", newline=None'),
@@ -805,7 +810,9 @@ def evidence_contract(workdir, failures):
             declaration = json.dumps(golden_declaration(text))
         with open(declaration_path, "wb") as handle:
             handle.write(declaration if isinstance(declaration, bytes) else declaration.encode("utf-8"))
-        args = [report_path, "--declare", declaration_path, "--expected-commit", revision, "--json"]
+        args = [report_path, "--declare", declaration_path, "--json"]
+        if revision is not None:
+            args += ["--expected-commit", revision]
         if build is not None:
             args += ["--expected-build", build]
         if not matches(SELF, args, unknown, digest, int(bool(unknown))):
@@ -828,6 +835,11 @@ def evidence_contract(workdir, failures):
                 os.unlink(copy)
 
     check_case("the expected commit, build and exact declaration pass", build="2050")
+    code, out, err = run_tool([report_path, "--declare", declaration_path, "--expected-commit", commit])
+    if code or err or "evidence_complete=true hardware_validated=false" not in out:
+        fail("a complete matrix must leave the owner validation decision pending", failures)
+    check_case("the report cannot supply its own expected commit", revision=None, unknown=ids, fault="unbound")
+    check_case("a build number alone cannot identify the release", revision=None, build="2050", unknown=ids)
     check_case("a different commit", revision="a" * 40, unknown=ids, fault="revision")
     check_case("a different build", build="2051", unknown=ids, fault="build")
     crlf = golden.replace("\n", "\r\n")
@@ -914,6 +926,10 @@ def evidence_contract(workdir, failures):
     code, out, err = run_tool(args)
     if code != 0 or err or json.loads(out) != emit_declaration(golden):
         fail("a template must be bound, complete and initially unobserved", failures)
+    for unbound in (args[:2], args[:2] + args[4:]):
+        code, out, err = run_tool(unbound)
+        if code != 1 or out or "--expected-commit" not in err:
+            fail("a template requires an independently supplied commit", failures)
     for index, value in ((3, "a" * 40), (5, "2051")):
         mismatch = list(args)
         mismatch[index] = value
