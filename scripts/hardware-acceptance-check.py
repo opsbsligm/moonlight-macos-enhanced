@@ -863,7 +863,10 @@ def evidence_contract(workdir, failures):
                    unknown={"keyboard-unicode", "secure-attention-sequence"},
                    fault="frames" if index == 0 else None)
     pads = {"controllers-two-pads", "host-side-controller-behaviour"}
-    for index, slot in enumerate(("00", "16", "-1", "１", "9" * 5000)):
+    # A non-ASCII key is a malformed machine block, not just a malformed
+    # player set. A non-ASCII *value* below invalidates only its own row.
+    check_case("non-ASCII slot key", golden.replace("slot.1", "slot.１"), unknown=ids)
+    for index, slot in enumerate(("00", "16", "-1", "9" * 5000)):
         check_case("invalid slot #%d" % index, golden.replace("slot.1", "slot." + slot),
                    unknown=pads, fault="slots" if index == 0 else None)
     check_case("nonsense player type", golden.replace("slot.1=ps", "slot.1=true"), unknown=pads)
