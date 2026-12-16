@@ -613,6 +613,9 @@ static NSString *ReportRenderedFps(DiagnosticsFeatureState *state) {
                               @"no-source-submit=%u stall=%@",
                               ReportVideoWindowIsFresh(state) ? @"fresh" : @"stale",
                               state.videoNoDecodeWindows, state.videoNoSourceSubmitWindows, stall]];
+            NSString *outputs = state.hasDecoderOutputCount ? @(state.decoderOutputFrames).stringValue : @"unavailable";
+            [lines addObject:[NSString stringWithFormat:@"decode submissions=%u VT outputs=%@ source submissions=%u interpolated submissions=%u",
+                              state.decodedFrames, outputs, state.renderedFrames, state.interpolatedSubmissions]];
         }
     }
 
@@ -771,6 +774,10 @@ static NSString *MachineParamState(DiagnosticsFeatureParam *param, double effect
                               state.videoMeasurementWindowMs]];
             [lines addObject:[NSString stringWithFormat:@"ml.video.measurement_age_ms=%llu",
                               state.videoMeasurementAgeMs]];
+            if (state.hasDecoderOutputCount) {
+                [lines addObject:[NSString stringWithFormat:@"ml.video.window.vt_outputs=%u", state.decoderOutputFrames]];
+            }
+            [lines addObject:[NSString stringWithFormat:@"ml.video.window.interpolated=%u", state.interpolatedSubmissions]];
             [lines addObject:[NSString stringWithFormat:@"ml.video.window.no_decode=%u",
                               state.videoNoDecodeWindows]];
             [lines addObject:[NSString stringWithFormat:@"ml.video.window.no_source_submit=%u",

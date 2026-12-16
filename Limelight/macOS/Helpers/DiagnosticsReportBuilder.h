@@ -65,6 +65,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic) uint64_t receivedBytes;
 @property (nonatomic) uint64_t videoMeasurementWindowMs;
 @property (nonatomic) uint64_t videoMeasurementAgeMs;
+@property (nonatomic) BOOL hasDecoderOutputCount;
+@property (nonatomic) uint32_t decoderOutputFrames;
+@property (nonatomic) uint32_t interpolatedSubmissions;
 /// Consecutive complete windows, not timer ticks. Never inferred from live counters.
 @property (nonatomic) uint32_t videoNoDecodeWindows;
 @property (nonatomic) uint32_t videoNoSourceSubmitWindows;

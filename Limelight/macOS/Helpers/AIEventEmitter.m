@@ -12,6 +12,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+static const off_t AIEventLogLimit = 16 * 1024 * 1024;
+
 static dispatch_queue_t AIEventQueue(void) {
     static dispatch_queue_t queue;
     static dispatch_once_t once;
@@ -113,6 +115,11 @@ static void AIEventAppend(NSString *path, NSData *line) {
     struct stat info;
     int fd = AIEventOpen(path, YES, &info);
     if (fd < 0) return;
+    if (info.st_size < 0 || info.st_size > AIEventLogLimit ||
+        line.length > (NSUInteger)(AIEventLogLimit - info.st_size)) {
+        close(fd);
+        return;
+    }
     // Keep even an interrupted writer's bytes intact. Never glue a new JSON
     // object to a partial record or truncate someone else's evidence.
     char last;
@@ -203,7 +210,7 @@ static NSData *AIEventReadError(int code, NSError **error) {
     struct stat info;
     int fd = AIEventOpen(path, NO, &info);
     if (fd < 0) return AIEventReadError(errno, error);
-    if (info.st_size < 0 || info.st_size > 16 * 1024 * 1024) {
+    if (info.st_size < 0 || info.st_size > AIEventLogLimit) {
         close(fd);
         return AIEventReadError(EFBIG, error);
     }

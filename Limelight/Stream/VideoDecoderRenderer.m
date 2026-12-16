@@ -65,6 +65,7 @@ static void MLEmitClosedVideoStall(VideoStats window) {
         @"source_submitted": @(window.renderedFrames),
         @"interpolated": @(window.interpolatedFrames)
     } mutableCopy];
+    if (window.hasDecoderOutputCount) data[@"vt_outputs"] = @(window.decoderOutputFrames);
     uint64_t duration = MLVideoWindowStallMs(window);
     if (duration) data[@"stall_ms"] = @(duration);
     [AIEventEmitter emit:@"video_stall_window" data:data];
@@ -6524,6 +6525,9 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
             intervalCount = self->_renderIntervalSampleCount;
             memcpy(closedIntervals, self->_renderIntervalSamples, intervalCount * sizeof(*closedIntervals));
             progress = self->_submitProgress;
+            completedStats.hasDecoderOutputCount = rendererMode == MLActiveVideoRendererModeEnhanced ||
+                                                   rendererMode == MLActiveVideoRendererModeNative;
+            completedStats.decoderOutputFrames = progress.vtOutputs;
             self->_submitProgress = (MLSubmitProgress){0};
             self->_videoStats = completedStats;
             memset(&self->_activeWndVideoStats, 0, sizeof(VideoStats));

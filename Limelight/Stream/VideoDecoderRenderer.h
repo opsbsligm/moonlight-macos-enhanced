@@ -68,6 +68,8 @@ typedef struct {
   uint32_t noDecodeWindows;
   uint32_t noSourceSubmitWindows;
   uint64_t stallStartMs;
+  bool hasDecoderOutputCount;
+  uint32_t decoderOutputFrames;
 } VideoStats;
 
 // Ignore duplicates and out-of-order frames. Unsigned forward distance also

@@ -33,6 +33,9 @@ static void MLMeasureClosedVideoWindow(DiagnosticsFeatureState *state, VideoStat
     }
     state.videoMeasurementWindowMs = stats.lastUpdatedTimestamp - stats.measurementStartTimestamp;
     state.videoMeasurementAgeMs = nowMs - stats.lastUpdatedTimestamp;
+    state.hasDecoderOutputCount = stats.hasDecoderOutputCount;
+    state.decoderOutputFrames = stats.decoderOutputFrames;
+    state.interpolatedSubmissions = stats.interpolatedFrames;
     state.videoNoDecodeWindows = stats.noDecodeWindows;
     state.videoNoSourceSubmitWindows = stats.noSourceSubmitWindows;
     state.videoStallDurationMs = MLVideoWindowStallMs(stats);
