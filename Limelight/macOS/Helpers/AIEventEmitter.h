@@ -7,9 +7,8 @@
 //  field names the event type, `data` carries typed fields, `seq` is a
 //  process-wide monotonic counter, and `ts` is ISO-8601 UTC.
 //
-//  The emitter is a fire-and-forget singleton: callers emit from any
-//  thread; the file write is serialised on a private queue and fsync'd
-//  so a crash mid-write never leaves a torn line.
+//  Best effort: a private queue orders this process's writes; cooperating
+//  processes use an advisory file lock. A torn tail is preserved, not repaired.
 //
 
 #import <Foundation/Foundation.h>
@@ -24,13 +23,18 @@ NS_ASSUME_NONNULL_BEGIN
 /// nil for data is valid (the key is omitted, not an empty object).
 + (void)emit:(NSString *)event data:(nullable NSDictionary<NSString *, id> *)data;
 
-/// The absolute path of the JSONL event file. Overridable for tests via
-/// the ML_AI_EVENTS_PATH environment variable.
+/// The absolute path of the JSONL event file. An invalid ML_AI_EVENTS_PATH
+/// override resolves to an empty path instead of the default file.
 + (NSString *)eventsFilePath;
 
-/// Flush any pending writes and close the file handle. Call before the
-/// process exits in headless mode so the last event is on disk.
+/// Drain previously queued appends, including their sync and close attempts.
+/// This is a barrier, not an acknowledgement that storage accepted the data.
 + (void)flushAndClose;
+
+/// Read a bounded, complete JSONL snapshot without creating or modifying it.
+/// Distinguishes ENOENT (not created yet), EFBIG, EBADMSG and I/O errors.
++ (nullable NSData *)eventSnapshotWithCount:(NSUInteger *)count
+                                      error:(NSError * _Nullable * _Nullable)error;
 
 @end
 

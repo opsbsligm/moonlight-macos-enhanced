@@ -29,6 +29,9 @@
 #import <objc/runtime.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <dlfcn.h>
+#include <errno.h>
+#include <signal.h>
+#include <unistd.h>
 
 typedef enum : NSUInteger {
     SystemTheme,
@@ -2790,55 +2793,93 @@ static const void *MoonlightOriginalToolbarToolTipKey = &MoonlightOriginalToolba
 
 
 // --- AI Native CLI headless mode -------------------------------------------
-// `--ai-native <cmd>` runs and exits without bringing up the main UI, so an
-// Agent can drive the app binary directly instead of clicking through the
-// settings window. This is the natural-language-operation surface: the same
-// report the settings pane offers is one command away from a shell.
-//
-// Two commands, both read-only (no host touched, no setting written):
-//   report  print the full diagnostics report to stdout (the same text the
-//           "Copy Diagnostics Report" button puts on the pasteboard)
-//   events  print the semantic JSONL event stream to stdout (the file the
-//           runtime emitters append to; absence means no events yet)
-//
-// It runs from applicationWillFinishLaunching, on the main thread, which is
-// the thread currentReport wants (it reads the main database and the
-// pasteboard). The ownership probe already uses the database at this same
-// hook, so the store is ready here.
+// Called on the main thread before any UI is shown. Only headless processes
+// ignore SIGPIPE: a consumer that has gone away is an output error (exit 1).
+static BOOL MLWriteCLIOutput(NSData *bytes) {
+    if (!bytes) return NO;
+    const uint8_t *cursor = bytes.bytes;
+    size_t remaining = bytes.length;
+    while (remaining > 0) {
+        ssize_t n = write(STDOUT_FILENO, cursor, remaining);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return NO;
+        cursor += n;
+        remaining -= (size_t)n;
+    }
+    return YES;
+}
+
+// Describe this binary and its log, never another process's live stream.
+// No event payloads, user paths or host identifiers are in the status object.
+static NSData *MLAIStatus(NSString *state, NSData *snapshot, NSUInteger records) {
+    NSDictionary *info = NSBundle.mainBundle.infoDictionary;
+    NSString *(^buildField)(NSString *) = ^NSString *(NSString *key) {
+        id value = info[key];
+        return [value isKindOfClass:NSString.class] && [value length] ? value : @"unknown";
+    };
+    NSDictionary *status = @{
+        @"schema": @1,
+        @"build": @{@"git_commit": buildField(@"MLGitCommit"),
+                    @"version": buildField(@"CFBundleShortVersionString"),
+                    @"number": buildField(@"CFBundleVersion")},
+        @"event_log": @{@"state": state,
+                        @"bytes": snapshot ? @(snapshot.length) : (id)NSNull.null,
+                        @"records": snapshot ? @(records) : (id)NSNull.null}
+    };
+    NSMutableData *output = [[NSJSONSerialization dataWithJSONObject:status options:0 error:NULL] mutableCopy];
+    [output appendBytes:"\n" length:1];
+    return output;
+}
+
 static void MLRunAINativeCLIAndExitIfRequested(void) {
     NSArray<NSString *> *args = [NSProcessInfo processInfo].arguments;
     NSUInteger idx = [args indexOfObject:@"--ai-native"];
-    if (idx == NSNotFound || idx + 1 >= args.count) {
-        return;
-    }
-    NSString *cmd = [args objectAtIndex:idx + 1];
+    if (idx == NSNotFound) return;
+    signal(SIGPIPE, SIG_IGN);
     @autoreleasepool {
+        NSString *cmd = idx + 2 == args.count ? args[idx + 1] : nil;
+        NSData *output = nil;
         if ([cmd isEqualToString:@"report"]) {
-            NSString *report = [DiagnosticsReportBuilder currentReport];
-            if (report.length > 0) {
-                printf("%s\n", report.UTF8String);
+            output = [DiagnosticsReportBuilder canonicalReportBytesFromString:
+                      [DiagnosticsReportBuilder currentReport]];
+            if (output.length == 0) {
+                fputs("[ai-native] report unavailable\n", stderr);
+                exit(1);
             }
-            [AIEventEmitter emit:@"ai_cli" data:@{@"command": @"report",
-                                                  @"bytes": @(report.length)}];
-            [AIEventEmitter flushAndClose];
-            exit(report.length > 0 ? 0 : 1);
-        }
-        if ([cmd isEqualToString:@"events"]) {
-            NSString *path = [AIEventEmitter eventsFilePath];
-            NSString *body = [NSString stringWithContentsOfFile:path
-                                                       encoding:NSUTF8StringEncoding
-                                                          error:NULL];
-            if (body.length > 0) {
-                printf("%s\n", body.UTF8String);
+        } else if ([cmd isEqualToString:@"events"] || [cmd isEqualToString:@"status"]) {
+            NSUInteger records = 0;
+            NSError *error = nil;
+            output = [AIEventEmitter eventSnapshotWithCount:&records error:&error];
+            NSString *state = @"ready";
+            if (!output) {
+                switch (error.code) {
+                    case ENOENT: state = @"missing"; break;
+                    case EFBIG: state = @"too_large"; break;
+                    case EBADMSG: state = @"invalid"; break;
+                    default: state = @"unavailable"; break;
+                }
             }
-            [AIEventEmitter emit:@"ai_cli" data:@{@"command": @"events",
-                                                  @"bytes": @(body.length)}];
-            [AIEventEmitter flushAndClose];
-            exit(0);
+            if ([cmd isEqualToString:@"status"]) {
+                BOOL sent = MLWriteCLIOutput(MLAIStatus(state, output, records));
+                exit(sent && (output || error.code == ENOENT) ? 0 : 1);
+            }
+            if (!output) {
+                if (error.code == ENOENT) exit(0); // No file yet; don't create one by reading.
+                fprintf(stderr, "[ai-native] event log: %s\n", state.UTF8String);
+                exit(1);
+            }
+        } else {
+            fputs("[ai-native] expected --ai-native report|events|status\n", stderr);
+            exit(2);
         }
-        fprintf(stderr, "[ai-native] unknown command: %s (expected report|events)\n",
-                cmd.UTF8String);
-        exit(2);
+        if (!MLWriteCLIOutput(output)) {
+            fputs("[ai-native] output failed\n", stderr);
+            exit(1);
+        }
+        // Keep the existing audit event, after the snapshot was delivered.
+        [AIEventEmitter emit:@"ai_cli" data:@{@"command": cmd, @"bytes": @(output.length)}];
+        [AIEventEmitter flushAndClose];
+        exit(0);
     }
 }
 - (void)applicationWillFinishLaunching:(NSNotification *)notification {
