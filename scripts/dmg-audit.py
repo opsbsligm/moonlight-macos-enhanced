@@ -262,7 +262,14 @@ def localization_findings(app, info, tables):
     return problems
 
 
-def inspect(image, version=None, build=None, tables=None):
+def verify_commit(info, expected):
+    if not re.fullmatch(r"[0-9a-f]{40}", expected) or expected == "0" * 40:
+        raise SystemExit("error: the expected commit must be a complete, non-null Git SHA")
+    if info.get("MLGitCommit") != expected:
+        raise SystemExit("error: the DMG commit does not match the release pipeline")
+
+
+def inspect(image, version=None, build=None, tables=None, commit=None):
     """Require the shape every installer needs, and report what is inside it."""
     problems = []
     with Mounted(image) as point:
@@ -284,6 +291,8 @@ def inspect(image, version=None, build=None, tables=None):
             else:
                 with open(plist, "rb") as handle:
                     info = plistlib.load(handle)
+                if commit is not None:
+                    verify_commit(info, commit)
                 mismatch = False
                 for key, want in (("CFBundleShortVersionString", version),
                                   ("CFBundleVersion", build)):
@@ -406,12 +415,15 @@ def self_test():
     source = os.path.join(workspace, "source-tables")
     write_tables(source, tables)
     expected = read_tables(source)
-    prompt = {"NSMicrophoneUsageDescription": "Used to capture audio"}
+    revision = "a" * 40
+    prompt = {"NSMicrophoneUsageDescription": "Used to capture audio", "MLGitCommit": revision}
     try:
         good = os.path.join(workspace, "Moonlight-Enhanced.dmg")
         build_image(os.path.join(workspace, "staged-good"), good, with_link=True,
                     localizations=tables, info=prompt)
-        inspect(good, version="9.9.9", build="1", tables=expected)
+        inspect(good, version="9.9.9", build="1", tables=expected, commit=revision)
+        expect_rejection("an image from another commit with the same version and build",
+                         lambda: inspect(good, version="9.9.9", build="1", commit="b" * 40))
         hdiutil_verify(good)
         sidecar = write_checksum(good)
         verify_checksums([sidecar], [workspace])
@@ -577,6 +589,12 @@ def self_test_mount_fallback(image):
 
 def self_test_checksums():
     """The ubuntu half of the rule: the sidecar binds the exact bytes, or it is worthless."""
+    revision = "a" * 40
+    verify_commit({"MLGitCommit": revision}, revision)
+    expect_rejection("no embedded revision", lambda: verify_commit({}, revision))
+    expect_rejection("a different revision", lambda: verify_commit({"MLGitCommit": "b" * 40}, revision))
+    for invalid in ("", "unknown", "0" * 40, revision[:8], revision.upper()):
+        expect_rejection("invalid release identity", lambda: verify_commit({"MLGitCommit": invalid}, invalid))
     workspace = tempfile.mkdtemp(prefix="dmg-audit-sum-")
     try:
         image = os.path.join(workspace, "Moonlight-macOS-Enhanced-x86_64.dmg")
@@ -615,6 +633,7 @@ def main():
     parser.add_argument("images", nargs="*", help="DMG files to check")
     parser.add_argument("--version", default=None, help="CFBundleShortVersionString expected")
     parser.add_argument("--build", default=None, help="CFBundleVersion expected")
+    parser.add_argument("--commit", help="full source commit from the release pipeline")
     parser.add_argument("--write-checksums", action="store_true",
                         help="write <image>.sha256 beside each image that passes")
     parser.add_argument("--verify-checksums", nargs="+", metavar="SIDECAR",
@@ -629,6 +648,10 @@ def main():
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--self-test-checksums", action="store_true")
     args = parser.parse_args()
+
+    if args.commit is not None and (args.skip_image_check or args.verify_checksums or
+                                    args.self_test or args.self_test_checksums):
+        parser.error("--commit requires inspection of the packaged app")
 
     if args.self_test:
         self_test()
@@ -646,7 +669,7 @@ def main():
             raise SystemExit("error: %s does not exist, so it was never packaged" % image)
         if not args.skip_image_check:
             hdiutil_verify(image)
-            inspect(image, version=args.version, build=args.build,
+            inspect(image, version=args.version, build=args.build, commit=args.commit,
                     tables=read_tables(args.localizations_from))
         if args.write_checksums:
             print("wrote %s" % write_checksum(image))

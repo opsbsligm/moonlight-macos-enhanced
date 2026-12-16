@@ -683,17 +683,18 @@ def verify_host_reads(report, refusals):
 
 
 def build(timeout):
-    env = dict(os.environ, DEVELOPER_DIR=env_developer_dir())
-    cmd = ["xcodebuild", "-project", os.path.join(ROOT, "Moonlight.xcodeproj"),
+    allowed = ("HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "TMPDIR", "TOOLCHAINS",
+               "SDKROOT", "CLANG_MODULE_CACHE_PATH", "SWIFT_MODULECACHE_PATH", "XDG_CACHE_HOME")
+    env = {key: os.environ[key] for key in allowed if key in os.environ}
+    env["DEVELOPER_DIR"] = env_developer_dir()
+    cmd = ["xcodebuild", "-hideShellScriptEnvironment", "-project", os.path.join(ROOT, "Moonlight.xcodeproj"),
            "-scheme", "Moonlight for macOS", "-configuration", "Debug",
            "-destination", "platform=macOS,arch=arm64",
            "-derivedDataPath", DERIVED, "build"]
-    proc = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT, env=env, timeout=timeout)
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, cwd=ROOT, env=env, timeout=timeout)
     if proc.returncode != 0:
-        tail = [line for line in proc.stdout.splitlines() if "error:" in line][:6]
-        print("FAIL the Debug build of the probe did not succeed")
-        for line in tail:
-            print("     %s" % line.strip())
+        print(f"FAIL the Debug build of the probe did not succeed (exit {proc.returncode})")
         return None
     return os.path.join(DERIVED, "Build", "Products", "Debug", project_identity.product_name() + ".app")
 
@@ -731,8 +732,7 @@ def run(app, out, timeout, hold_seconds=None):
     #     exits 1 makes `open` exit 0. So this function never quotes a return code as a
     #     verdict: `report.json` is the verdict, and a missing report says the entry point
     #     never ran whatever `open` claimed.
-    stderr_path = os.path.join(out, "probe-stderr.txt")
-    command = ["open", "-n", "-W", "--stderr", stderr_path,
+    command = ["open", "-n", "-W", "--stderr", os.devnull,
                "--env", "HOME=" + home, "--env", "ML_RENDER_PROBE=1",
                # Ask for the AP15 write-chain pass. The app's Release binary cannot
                # reach the pass at all (it is Debug-only), so the flag costs nothing
@@ -757,13 +757,9 @@ def run(app, out, timeout, hold_seconds=None):
                     hold.kill()
                 except Exception:
                     pass
-    if os.path.exists(stderr_path):
-        with open(stderr_path, encoding="utf-8", errors="replace") as handle:
-            print(handle.read().strip()[-500:])
     path = os.path.join(out, "report.json")
     if not os.path.exists(path):
-        print("FAIL the probe wrote no report: the Debug entry point did not run "
-              "(see %s above)" % os.path.basename(stderr_path))
+        print("FAIL the Debug probe did not produce a report")
         return None
     with open(path, encoding="utf-8") as handle:
         return json.load(handle)
@@ -1268,10 +1264,15 @@ def main():
     if args.self_test:
         return self_test()
 
-    out = (args.out
-           or os.environ.get("ML_RENDER_PROBE_OUT_DIR")
-           or tempfile.mkdtemp(prefix="render-probe-"))
-    os.makedirs(out, exist_ok=True)
+    out = args.out or os.environ.get("ML_RENDER_PROBE_OUT_DIR")
+    if out:
+        os.makedirs(out, exist_ok=True)
+        return run_probe(args, out)
+    with tempfile.TemporaryDirectory(prefix="render-probe-") as directory:
+        return run_probe(args, directory)
+
+
+def run_probe(args, out):
     app = args.app or build(args.timeout)
     if app is None:
         return 1

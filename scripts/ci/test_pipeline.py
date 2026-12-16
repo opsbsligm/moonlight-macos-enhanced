@@ -250,10 +250,14 @@ class PipelineTests(Sandbox):
                    cwd=self.root, env=self.env, check=False)
 
     def build_fixture(self, code=0, version_code=0, inventory_code=0):
+        self.env["CI_COMMIT_SHA"] = "a" * 40
         executable(self.root / "Limelight/build-number.sh",
-                   "#!/bin/sh\nprintf '123\\n'\nexit %d\n" % version_code)
+                   '#!/bin/sh\nif test "$1" = --print-sha; then\n'
+                   '  printf "%s\\n" "' + "a" * 40 + '"\nelse\n  printf "123\\n"\nfi\n'
+                   f'exit {version_code}\n')
         # Feed the compiler stub's output (including stderr) to both real audits.
-        for script in ("ci/checked-build.py", "build-warning-audit.py", "source-membership-audit.py"):
+        for script in ("ci/checked-build.py", "build-warning-audit.py", "source-membership-audit.py",
+                       "analyzer-audit.py"):
             dest = self.root / "scripts" / script
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / "scripts" / script, dest)
@@ -266,6 +270,7 @@ class PipelineTests(Sandbox):
                    '#!/bin/sh\nprintf "%s\\n" "$@" > build-arguments\n'
                    'test -z "${UNRELATED_CI_SETTING+x}" || exit 35\n'
                    'printf "CompileC %s/Limelight/Included.m\\n" "$PWD"\n'
+                   'if test -f with-analysis; then printf "%s\\n" "--analyze /fixture/Limelight/Included.m"; fi\n'
                    'printf "fixture-private-output\\n" >&2\n'
                    'if test -f with-warning; then\n'
                    '  printf "%s/Limelight/Included.m:2:1: warning: fixture-private-output\\n" "$PWD" >&2\n'
@@ -303,6 +308,8 @@ class PipelineTests(Sandbox):
         self.assertIn("source-membership-audit.py: exit 0", result.stdout)
         self.assertIn("-hideShellScriptEnvironment",
                       (self.root / "build-arguments").read_text().splitlines())
+        self.assertIn("ML_GIT_SHA=" + self.env["CI_COMMIT_SHA"],
+                      (self.root / "build-arguments").read_text().splitlines())
         self.assertFalse((self.root / "build.log").exists())
         artifacts = CI["build-app"]["artifacts"]
         self.assertEqual(artifacts["when"], "on_success")
@@ -326,6 +333,41 @@ class PipelineTests(Sandbox):
         self.assertNotEqual(missing.returncode, 0)
         self.assertIn("source-membership-audit.py: exit 1", missing.stdout)
         self.assertIn("Limelight/Missing.m", missing.stdout)
+
+    def test_mirror_build_and_analysis_keep_transcripts_private(self):
+        self.build_fixture()
+        workflow = yaml.safe_load((ROOT / ".github/workflows/build.yml").read_text())
+        self.assertNotIn("artifacts", CI["audit:deep"])
+        self.assertIn("bash -eo pipefail -x < gates-deep.txt", CI["audit:deep"]["script"])
+        for job, action in (("build_arch", "build"), ("analyze", "analyze")):
+            steps = workflow["jobs"][job]["steps"]
+            commands = [step.get("run", "") for step in steps]
+            checked = [cmd for cmd in commands if "scripts/ci/checked-build.py" in cmd]
+            self.assertEqual(len(checked), 1)
+            self.assertTrue(checked[0].rstrip().endswith(" " + action))
+            self.assertNotIn("| tee", checked[0])
+            self.assertNotIn("analyze.log", json.dumps(steps))
+            self.assertNotIn("leaks-sweep", json.dumps(steps))
+            if job == "build_arch":
+                self.assertTrue(any("leak-audit.py" in cmd and "--growth-cycles 16" in cmd for cmd in commands))
+        command = [sys.executable, "-I", "-B", "scripts/ci/checked-build.py", "analyze"]
+        for marker, expected in ((None, 1), ("with-analysis", 0), ("with-warning", 1)):
+            if marker:
+                (self.root / marker).touch()
+            result = run(*command, cwd=self.root, env=self.env, check=False)
+            self.assertEqual(result.returncode, expected)
+            self.assertIn("analyzer-audit.py: exit %d" % expected, result.stdout)
+            self.assertNotIn("fixture-private-output", result.stdout)
+
+    def test_incomplete_transcript_cannot_pass(self):
+        self.build_fixture()
+        for emit in ("exit 0", "printf 'fixture-private-output\\n'; head -c 16777217 /dev/zero"):
+            executable(self.bin / "xcodebuild", "#!/bin/sh\n" + emit + "\n")
+            result = self.job("build-app")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("Missing or oversized build transcript", result.stdout)
+            self.assertNotIn("fixture-private-output", result.stdout)
+            self.assertFalse((self.root / "build.log").exists())
 
     def test_build_rejects_changed_native_frameworks(self):
         self.build_fixture(inventory_code=1)
@@ -361,10 +403,29 @@ class PipelineTests(Sandbox):
         self.assertEqual(self.job("build-app").returncode, 19)
         self.assertFalse((self.root / "build-arguments").exists())
 
-    def test_failed_smoke_survives_tee(self):
+    def test_wrong_checkout_never_builds_and_images_require_pipeline_identity(self):
+        self.build_fixture()
+        self.env["CI_COMMIT_SHA"] = "b" * 40
+        self.assertNotEqual(self.job("build-app").returncode, 0)
+        self.assertFalse((self.root / "build-arguments").exists())
+        for step in CI["package-dmg"]["script"]:
+            if "scripts/dmg-audit.py" in step:
+                self.assertIn('--commit "$CI_COMMIT_SHA"', step)
+                break
+        else:
+            self.fail("missing GitLab DMG audit")
+        jobs = yaml.safe_load((ROOT / ".github/workflows/build.yml").read_text())["jobs"]
+        for job in ("build_arch", "build_universal"):
+            audits = [step["run"] for step in jobs[job]["steps"] if "scripts/dmg-audit.py" in step.get("run", "")]
+            self.assertEqual(len(audits), 1)
+            self.assertIn('--commit "$GITHUB_SHA"', audits[0])
+
+    def test_failed_smoke_stops_pipeline_without_log_artifacts(self):
         executable(self.root / "scripts/integration-test.sh", "#!/bin/sh\nexit 31\n")
         self.env.update(CONFIGURATION="Release", DERIVED_DATA_PATH="build/derivedData")
         self.assertEqual(self.job("test-app").returncode, 31)
+        self.assertNotIn("artifacts", CI["test-app"])
+        self.assertFalse((self.root / "test-integration.log").exists())
 
     def test_public_dependencies_need_no_token_and_preserve_runner_config(self):
         executable(self.bin / "git", "#!" + sys.executable + "\n"
@@ -608,7 +669,8 @@ class LaunchTests(Sandbox):
                           "LSMinimumSystemVersion": "12.0"}, stream)
         source = self.root / "smoke.c"
         source.write_text('#include <stdlib.h>\n#include <unistd.h>\n'
-                          'int main(void) { if (getenv("SMOKE_EXIT")) return 17; '
+                          'int main(void) { if (getenv("SMOKE_EXIT")) { '
+                          'write(2, "private-launch-output\\n", 22); return 17; } '
                           'sleep(45); return 0; }\n')
         binary = contents / "MacOS/SmokeFixture"
         run("xcrun", "clang", str(source), "-o", str(binary))
@@ -627,6 +689,9 @@ class LaunchTests(Sandbox):
             result = run("bash", str(ROOT / "scripts/integration-test.sh"), str(app),
                          env=env, check=False)
             self.assertEqual(result.returncode == 0, not fail, result.stdout)
+            self.assertNotIn("private-launch-output", result.stdout)
+            if fail:
+                self.assertIn("App did not stay running (exit 17)", result.stdout)
             self.assertIsNone(existing.poll(), "the user's existing instance must survive")
         self.assertEqual(list(self.temp.iterdir()), [])
 

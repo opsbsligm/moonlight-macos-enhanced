@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Xcode and both transcript gates without publishing the build environment."""
+"""Audit Xcode output without publishing the build environment."""
 import os
 from pathlib import Path
 import re
@@ -15,15 +15,17 @@ BUILD_ENV = (
     "SWIFT_MODULECACHE_PATH", "XDG_CACHE_HOME",
 )
 LIMIT = 16 * 1024 * 1024
-AUDITS = (("build-warning-audit.py", "--log"),
-          ("source-membership-audit.py", "--build-log"))
+AUDITS = {
+    "build": (("build-warning-audit.py", "--log"), ("source-membership-audit.py", "--build-log")),
+    "analyze": (("analyzer-audit.py", "--log"),),
+}
 
 
 def locations(data):
     # Neither a compiler diagnostic nor a warning's message is safe to echo.
     # Only name existing first-party files and optional line numbers.
     matches = re.finditer(rb"(?:/|::error file=)(Limelight/[A-Za-z0-9_+ ./-]{1,240}"
-                          rb"\.(?:swift|mm|m|c|h))(?::(\d+):\d+: (?:warning|error):|::)", data)
+                          rb"\.(?:swift|mm|m|c|h))(?::([1-9][0-9]{0,6}):[0-9]{1,6}: (?:warning|error):|::)", data)
     seen = set()
     for match in matches:
         path = Path(match[1].decode("ascii"))
@@ -38,6 +40,9 @@ def locations(data):
 
 
 def main(args):
+    if not args or args[-1] not in AUDITS:
+        print("Expected a final build or analyze action")
+        return 2
     env = {key: os.environ[key] for key in BUILD_ENV if key in os.environ}
     with subprocess.Popen(["xcodebuild", "-hideShellScriptEnvironment", *args], env=env,
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -57,7 +62,7 @@ def main(args):
         return 1
 
     failed = False
-    for script, option in AUDITS:
+    for script, option in AUDITS[args[-1]]:
         # Each audit sees the same complete, unfiltered bytes on a fresh pipe.
         result = subprocess.run([sys.executable, "-I", "-B", "scripts/" + script,
                                  option, "/dev/stdin"], input=log, env=env,
