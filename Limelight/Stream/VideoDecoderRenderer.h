@@ -90,8 +90,9 @@ static inline void MLFinishVideoWindow(VideoStats *window, uint64_t endMs, Video
     window->interpolatedFps = (float)(window->interpolatedFrames * perSecond);
     window->scaledFps = (float)(window->scaledFrames * perSecond);
 
-    bool adjacent = previous.lastUpdatedTimestamp == startMs && startMs != 0;
-    bool complete = endMs > startMs && endMs - startMs >= 1000;
+    bool adjacent = previous.lastUpdatedTimestamp == startMs && previous.measurementStartTimestamp &&
+                    startMs > previous.measurementStartTimestamp && startMs - previous.measurementStartTimestamp >= 1000;
+    bool complete = startMs != 0 && endMs > startMs && endMs - startMs >= 1000;
     bool hasPayload = complete && (window->receivedFrames > 0 || window->receivedBytes > 0);
     window->noDecodeWindows = hasPayload && !window->decodedFrames
         ? 1 + (adjacent ? previous.noDecodeWindows : 0) : 0;
@@ -101,10 +102,23 @@ static inline void MLFinishVideoWindow(VideoStats *window, uint64_t endMs, Video
     window->stallStartMs = streak > 1 ? previous.stallStartMs : (streak ? startMs : 0);
 }
 
+// Only closed receive windows count. Zero with an active streak means unknown:
+// a corrupt start must not turn uptime into stall time or imply recovery.
+static inline uint64_t MLVideoWindowStallMs(VideoStats window) {
+    uint64_t start = window.measurementStartTimestamp;
+    uint64_t end = window.lastUpdatedTimestamp;
+    uint64_t first = window.stallStartMs;
+    if (!first || first > start || end <= start || end - start < 1000) return 0;
+    if (window.noDecodeWindows && window.noSourceSubmitWindows) return 0;
+    uint64_t count = window.noDecodeWindows ? window.noDecodeWindows : window.noSourceSubmitWindows;
+    if (!count || (count == 1 && first != start) || start - first < (count - 1) * 1000) return 0;
+    return end - first;
+}
+
 static inline bool MLVideoWindowIsFresh(VideoStats window, uint64_t nowMs) {
     uint64_t endMs = window.lastUpdatedTimestamp;
-    return endMs > window.measurementStartTimestamp && endMs - window.measurementStartTimestamp >= 1000 &&
-           nowMs >= endMs && nowMs - endMs <= 1500;
+    return window.measurementStartTimestamp != 0 && endMs > window.measurementStartTimestamp &&
+           endMs - window.measurementStartTimestamp >= 1000 && nowMs >= endMs && nowMs - endMs <= 1500;
 }
 
 // A timer may visit window 1 and then window 3. Report the threshold crossing

@@ -65,6 +65,12 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic) uint64_t receivedBytes;
 @property (nonatomic) uint64_t videoMeasurementWindowMs;
 @property (nonatomic) uint64_t videoMeasurementAgeMs;
+/// Consecutive complete windows, not timer ticks. Never inferred from live counters.
+@property (nonatomic) uint32_t videoNoDecodeWindows;
+@property (nonatomic) uint32_t videoNoSourceSubmitWindows;
+/// Elapsed to the close, not the export. Zero with a nonzero streak means
+/// that its start was not measurable, never that it recovered.
+@property (nonatomic) uint64_t videoStallDurationMs;
 @property (nonatomic) float jitterMs;
 @property (nonatomic, copy, nullable) NSString *videoFormatName;
 @property (nonatomic, copy, nullable) NSDictionary<NSString *, NSNumber *> *actualPresentation;

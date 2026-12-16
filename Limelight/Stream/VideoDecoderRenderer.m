@@ -7,6 +7,7 @@
 //
 
 #import "VideoDecoderRenderer.h"
+#import "AIEventEmitter.h"
 #include "Limelight-internal.h"
 #import "RendererLayerContainer.h"
 #import <Foundation/Foundation.h>
@@ -49,6 +50,25 @@
 @protocol MTLFXSpatialScaler;
 @end
 #endif
+
+// Sample only abnormal, closed windows, never individual frames or UI timer
+// ticks. No device identifiers, input values, host data or frame content.
+static void MLEmitClosedVideoStall(VideoStats window) {
+    if (!window.noDecodeWindows && !window.noSourceSubmitWindows) return;
+    if (!MLVideoWindowIsFresh(window, window.lastUpdatedTimestamp)) return;
+    NSMutableDictionary *data = [@{
+        @"window_ms": @(window.lastUpdatedTimestamp - window.measurementStartTimestamp),
+        @"no_decode": @(window.noDecodeWindows),
+        @"no_source_submit": @(window.noSourceSubmitWindows),
+        @"received": @(window.receivedFrames),
+        @"decode_accepted": @(window.decodedFrames),
+        @"source_submitted": @(window.renderedFrames),
+        @"interpolated": @(window.interpolatedFrames)
+    } mutableCopy];
+    uint64_t duration = MLVideoWindowStallMs(window);
+    if (duration) data[@"stall_ms"] = @(duration);
+    [AIEventEmitter emit:@"video_stall_window" data:data];
+}
 
 // What a frame that has just been drawn is worth to the numbers on screen.
 //
@@ -6547,6 +6567,7 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
                 LiCompleteVideoFrameCtx(depacketizerCtx, handle, DR_NEED_IDR);
                 break;
             }
+            MLEmitClosedVideoStall(completedStats);
             Log(LOG_I, @"[video] Stream submit window source=%u submitted=%u interpolated=%u queueAvg=%.3fms decodeAvg=%.3fms pending=%d windowMs=%llu decodeAccepted=%u vtOutputs=%u",
                 completedStats.receivedFrames, completedStats.renderedFrames, completedStats.interpolatedFrames,
                 completedStats.renderedFrames ? (double)completedStats.totalRenderTime / completedStats.renderedFrames : 0.0,

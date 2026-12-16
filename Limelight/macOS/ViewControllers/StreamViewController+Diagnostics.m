@@ -24,6 +24,20 @@ static const void *const kMLTransientButtonTitleKey = &kMLTransientButtonTitleKe
 // lost the stream and the backoff counters are the answer.
 static __weak StreamViewController *MLFeatureStateStreamController = nil;
 
+// Called only with the renderer's closed snapshot and a newly allocated report state.
+// Do not infer elapsed time from timer reads or the age of the snapshot.
+static void MLMeasureClosedVideoWindow(DiagnosticsFeatureState *state, VideoStats stats, uint64_t nowMs) {
+    if (!stats.measurementStartTimestamp || stats.lastUpdatedTimestamp <= stats.measurementStartTimestamp ||
+        stats.lastUpdatedTimestamp - stats.measurementStartTimestamp < 1000 || nowMs < stats.lastUpdatedTimestamp) {
+        return;
+    }
+    state.videoMeasurementWindowMs = stats.lastUpdatedTimestamp - stats.measurementStartTimestamp;
+    state.videoMeasurementAgeMs = nowMs - stats.lastUpdatedTimestamp;
+    state.videoNoDecodeWindows = stats.noDecodeWindows;
+    state.videoNoSourceSubmitWindows = stats.noSourceSubmitWindows;
+    state.videoStallDurationMs = MLVideoWindowStallMs(stats);
+}
+
 @implementation StreamViewController (Diagnostics)
 
 // The report's sidebar block gets every number from the same two places the sidebar's own
@@ -164,12 +178,7 @@ static NSString *MLVideoFormatName(int videoFormat) {
                 // Startup counters are useful, but a partial window cannot establish a rate.
                 stats = renderer.videoStats;
             } else {
-                uint64_t nowMs = LiGetMillis();
-                if (stats.measurementStartTimestamp > 0 && stats.lastUpdatedTimestamp > stats.measurementStartTimestamp &&
-                    nowMs >= stats.lastUpdatedTimestamp) {
-                    state.videoMeasurementWindowMs = stats.lastUpdatedTimestamp - stats.measurementStartTimestamp;
-                    state.videoMeasurementAgeMs = nowMs - stats.lastUpdatedTimestamp;
-                }
+                MLMeasureClosedVideoWindow(state, stats, LiGetMillis());
             }
             state.hasVideoStats = (stats.receivedFrames > 0 || stats.decodedFrames > 0 ||
                                    stats.renderedFrames > 0 || stats.receivedBytes > 0);
