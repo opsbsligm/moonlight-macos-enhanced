@@ -264,6 +264,11 @@ build-app:
 native-dependency-scanning:
   stage: test
   tags: [安全扫描]
+  # The 19.6.2 runners (27/28) drop the cyclonedx report upload before it
+  # reaches nginx (403, bare-hex correlation, no workhorse/rails trace), while
+  # the 19.5.3 runner 14 uploads the same report type as gzip and gets 201.
+  # Pin this job to the known-good runner until the 19.6.2 helper is aligned.
+  runner: 14
   image:
     name: registry.gitlab.com/security-products/experiments/sbom-scanner@sha256:6fb6e6465130b309f10957def477af198885a85cd8daff25ca67258866d00fd4
   dependencies:
