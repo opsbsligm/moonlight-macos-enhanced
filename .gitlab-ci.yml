@@ -266,7 +266,6 @@ native-dependency-scanning:
   tags: [安全扫描]
   image:
     name: registry.gitlab.com/security-products/experiments/sbom-scanner@sha256:6fb6e6465130b309f10957def477af198885a85cd8daff25ca67258866d00fd4
-    pull_policy: if-not-present
   dependencies:
     - download-deps
   variables:
