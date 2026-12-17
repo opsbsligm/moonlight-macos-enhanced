@@ -7,6 +7,7 @@
 //
 
 #import "VideoDecoderRenderer.h"
+#import "AIEventEmitter.h"
 #include "Limelight-internal.h"
 #import "RendererLayerContainer.h"
 #import <Foundation/Foundation.h>
@@ -49,6 +50,26 @@
 @protocol MTLFXSpatialScaler;
 @end
 #endif
+
+// Sample only abnormal, closed windows, never individual frames or UI timer
+// ticks. No device identifiers, input values, host data or frame content.
+static void MLEmitClosedVideoStall(VideoStats window) {
+    if (!window.noDecodeWindows && !window.noSourceSubmitWindows) return;
+    if (!MLVideoWindowIsFresh(window, window.lastUpdatedTimestamp)) return;
+    NSMutableDictionary *data = [@{
+        @"window_ms": @(window.lastUpdatedTimestamp - window.measurementStartTimestamp),
+        @"no_decode": @(window.noDecodeWindows),
+        @"no_source_submit": @(window.noSourceSubmitWindows),
+        @"received": @(window.receivedFrames),
+        @"decode_accepted": @(window.decodedFrames),
+        @"source_submitted": @(window.renderedFrames),
+        @"interpolated": @(window.interpolatedFrames)
+    } mutableCopy];
+    if (window.hasDecoderOutputCount) data[@"vt_outputs"] = @(window.decoderOutputFrames);
+    uint64_t duration = MLVideoWindowStallMs(window);
+    if (duration) data[@"stall_ms"] = @(duration);
+    [AIEventEmitter emit:@"video_stall_window" data:data];
+}
 
 // What a frame that has just been drawn is worth to the numbers on screen.
 //
@@ -205,10 +226,6 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
 typedef struct MLDecodeFrameContext MLDecodeFrameContext;
 
 @interface VideoDecoderRenderer () <MTKViewDelegate>
-// Both writers already hold _statsLock, so the setter only needs the
-// plain-assignment semantics a nonatomic declaration gives the synthesized one;
-// the atomic qualifier would pair it with the user-defined getter and warn.
-@property (nonatomic, readwrite) VideoStats completedVideoStats;
 @property (nonatomic) int frameRate;
 @property (nonatomic, strong) MLBandwidthTracker *bandwidthTracker;
 - (void)resetVideoParameterSetState;
@@ -3266,7 +3283,7 @@ static void MLRetireDecoder(VTDecompressionSessionRef session CF_CONSUMED)
     memset(&_activeWndVideoStats, 0, sizeof(_activeWndVideoStats));
     _lastFrameNumber = 0;
     _videoStats = (VideoStats){0};
-    self.completedVideoStats = (VideoStats){0};
+    _completedVideoStats = (VideoStats){0};
 
     _lastFrameReceiveTimeMs = 0;
     _lastFramePresentationTimeMs = 0;
@@ -6503,10 +6520,14 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
         if (now - self->_activeWndVideoStats.measurementStartTimestamp >= 1000) {
             completedStats = self->_activeWndVideoStats;
             completedStats.jitterMs = self->_jitterMsEstimate;
-            MLFinishVideoWindow(&completedStats, now, self.completedVideoStats);
+            // We already hold _statsLock. The public getter would acquire it again.
+            MLFinishVideoWindow(&completedStats, now, self->_completedVideoStats);
             intervalCount = self->_renderIntervalSampleCount;
             memcpy(closedIntervals, self->_renderIntervalSamples, intervalCount * sizeof(*closedIntervals));
             progress = self->_submitProgress;
+            completedStats.hasDecoderOutputCount = rendererMode == MLActiveVideoRendererModeEnhanced ||
+                                                   rendererMode == MLActiveVideoRendererModeNative;
+            completedStats.decoderOutputFrames = progress.vtOutputs;
             self->_submitProgress = (MLSubmitProgress){0};
             self->_videoStats = completedStats;
             memset(&self->_activeWndVideoStats, 0, sizeof(VideoStats));
@@ -6544,12 +6565,13 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink,
             completedStats.renderedFpsOnePercentLow = MLComputeRenderedOnePercentLowFps(closedIntervals, intervalCount);
             os_unfair_lock_lock(&self->_statsLock);
             BOOL currentWindow = streamGeneration == self->_streamGeneration;
-            if (currentWindow) self.completedVideoStats = completedStats;
+            if (currentWindow) self->_completedVideoStats = completedStats;
             os_unfair_lock_unlock(&self->_statsLock);
             if (!currentWindow) {
                 LiCompleteVideoFrameCtx(depacketizerCtx, handle, DR_NEED_IDR);
                 break;
             }
+            MLEmitClosedVideoStall(completedStats);
             Log(LOG_I, @"[video] Stream submit window source=%u submitted=%u interpolated=%u queueAvg=%.3fms decodeAvg=%.3fms pending=%d windowMs=%llu decodeAccepted=%u vtOutputs=%u",
                 completedStats.receivedFrames, completedStats.renderedFrames, completedStats.interpolatedFrames,
                 completedStats.renderedFrames ? (double)completedStats.totalRenderTime / completedStats.renderedFrames : 0.0,

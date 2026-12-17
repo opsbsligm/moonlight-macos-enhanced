@@ -12,14 +12,12 @@ The driver issues three known events, flushes, and re-reads the file: one line p
 event, each line valid JSON, every line carrying ts/seq/pid/event, seq strictly
 increasing from 1, the three event names in the order issued, the data payload
 intact, the ISO-8601 timestamp parseable, and the file stable after flushAndClose.
-An env override (ML_AI_EVENTS_PATH) must point the file where the test says, and
-with no override the file must land in the documented default location.
+The default location is resolved only. All I/O, including every mutated writer,
+uses isolated fixtures. Drive the actual CLI functions against a synthetic report,
+then exercise concurrent writers, replacement, unsafe paths and failed reads.
 
-Then eight defects are planted, one at a time, in the shipping source or its wiring:
-the line break dropped, the path hardcoded, the data payload dropped, the sequence
-reset, the event field renamed, the pid dropped, the timestamp format truncated, and
-the project-file entry deleted. Seven are driven through a recompiled binary that must
-fail; the last is a wiring fact that must flip. Every one has to be caught.
+Every binary mutation must match once, compile, run and trip the intended check;
+a compiler error, crash or timeout never counts as a catch.
 
 Finally the wiring is checked from the text of the tree, because the stream is worth
 nothing if an event is never emitted or the CLI never reached: the eight emit sites
@@ -32,12 +30,18 @@ Usage: ai-native-event-stream-tests.py [root]
 Exit 0 when the shipping emitter passes, every planted defect is caught, and the
 wiring holds.
 """
+import fcntl
+import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+sys.dont_write_bytecode = True
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import apple_toolchain
@@ -81,6 +85,37 @@ def _worker_count(job_count, ceiling=4):
 DRIVER = r'''
 #import <Foundation/Foundation.h>
 #import "AIEventEmitter.h"
+#import "Window.h"
+#include <errno.h>
+#include <signal.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// Exercise the shipping CLI without AppKit, the user's store, or a UI launch.
+@interface DiagnosticsReportBuilder : NSObject
++ (NSString *)currentReport;
++ (NSData *)canonicalReportBytesFromString:(NSString *)report;
+@end
+@implementation DiagnosticsReportBuilder
++ (NSString *)currentReport { return @"状态：正常\r\n\n"; }
+/* production report bytes */
+@end
+
+/* production CLI */
+
+static BOOL stillOpen(NSString *path) {
+    struct stat disk, opened;
+    if (stat(path.fileSystemRepresentation, &disk) != 0) return YES;
+    NSArray *descriptors = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:@"/dev/fd"
+                                                                               error:NULL];
+    if (descriptors.count == 0) return YES;
+    for (NSString *name in descriptors) {
+        if (fstat(name.intValue, &opened) == 0 && disk.st_ino == opened.st_ino &&
+            disk.st_dev == opened.st_dev) return YES;
+    }
+    return NO;
+}
 
 static const char *EVENTS[3] = {"stream_started", "key_mapping", "edge_controls_opened"};
 static int gFailures = 0;
@@ -94,14 +129,61 @@ static void ck(BOOL ok, const char *what) {
     }
 }
 
-int main(void) {
+int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        const char *expected = getenv("ML_AI_EVENTS_EXPECT");
         const char *override = getenv("ML_AI_EVENTS_PATH");
-        ck(expected != NULL || (override != NULL && *override != '\0'),
-           "the driver is handed the event file it is to grade");
-        NSString *path = [NSString stringWithUTF8String:(expected != NULL ? expected : override)];
-        [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
+        if (argc == 2 && strcmp(argv[1], "--invalid-path") == 0) {
+            return override && AIEventEmitter.eventsFilePath.length == 0 ? 0 : 1;
+        }
+        if (argc == 2 && strcmp(argv[1], "--default-path") == 0) {
+            // Resolution only. Do not stat, create, emit, open or remove the default file.
+            if (override) return 2;
+            printf("%s\n", AIEventEmitter.eventsFilePath.fileSystemRepresentation);
+            return 0;
+        }
+        NSString *root = [[NSString stringWithUTF8String:argv[0]] stringByDeletingLastPathComponent];
+        NSString *path = override ? [NSString stringWithUTF8String:override] : nil;
+        ck(root.isAbsolutePath && [path hasPrefix:[root stringByAppendingString:@"/"]] &&
+           ![path.pathComponents containsObject:@".."] &&
+           [AIEventEmitter.eventsFilePath isEqualToString:path],
+           "the writer resolves the private fixture path before any I/O");
+        if (gFailures) {
+            printf("RUN FAILED (%d checks)\n", gChecks);
+            return 1; // Including the mutant that ignores the override.
+        }
+        if (argc == 2 && strcmp(argv[1], "--windows") == 0) {
+            VideoStats w = {.measurementStartTimestamp = 1000, .receivedFrames = 1,
+                            .decodedFrames = 1, .interpolatedFrames = 1};
+            MLFinishVideoWindow(&w, 1999, (VideoStats){0});
+            MLEmitClosedVideoStall(w); // Startup, not a completed stall.
+            MLFinishVideoWindow(&w, 2000, (VideoStats){0});
+            MLEmitClosedVideoStall(w);
+            VideoStats next = {.measurementStartTimestamp = 2000, .receivedFrames = 2,
+                               .decodedFrames = 2, .interpolatedFrames = 2,
+                               .hasDecoderOutputCount = true, .decoderOutputFrames = 1};
+            MLFinishVideoWindow(&next, 3150, w);
+            MLEmitClosedVideoStall(next);
+            VideoStats lost = {.measurementStartTimestamp = 3150, .receivedBytes = 512};
+            MLFinishVideoWindow(&lost, 4150, next);
+            MLEmitClosedVideoStall(lost);
+            VideoStats recovered = {.measurementStartTimestamp = 4150, .receivedFrames = 1,
+                                    .decodedFrames = 1, .renderedFrames = 1};
+            MLFinishVideoWindow(&recovered, 5150, lost);
+            MLEmitClosedVideoStall(recovered); // Healthy, no new stall event.
+            [AIEventEmitter flushAndClose];
+            return 0;
+        }
+        if (argc == 2 && strcmp(argv[1], "--batch") == 0) {
+            for (int i = 0; i < 24; i++) {
+                [AIEventEmitter emit:@"batch" data:@{@"ordinal": @(i)}];
+            }
+            [AIEventEmitter flushAndClose];
+            return 0;
+        }
+        if (argc > 1) {
+            MLRunAINativeCLIAndExitIfRequested();
+            return 73; // Would have launched the UI.
+        }
 
         [AIEventEmitter emit:@"stream_started" data:nil];
         [AIEventEmitter emit:@"key_mapping"
@@ -109,8 +191,8 @@ int main(void) {
                                @"host": @"host-uuid-1"}];
         [AIEventEmitter emit:@"edge_controls_opened"
                         data:@{@"reason": @"edge-sensor-arrival", @"edge": @(3)}];
-        [NSThread sleepForTimeInterval:0.6];
         [AIEventEmitter flushAndClose];
+        ck(!stillOpen(path), "the barrier closes the real writer descriptor");
 
         NSData *raw = [NSData dataWithContentsOfFile:path];
         ck(raw != nil, "the event file exists after flush");
@@ -153,8 +235,11 @@ int main(void) {
                      EVENTS[i]);
             ck([record[@"event"] isKindOfClass:[NSString class]] &&
                [record[@"event"] isEqualToString:@(EVENTS[i])], what);
-            ck([format dateFromString:record[@"ts"] ?: @""] != nil,
+            ck([record[@"pid"] isEqual:@(getpid())], "the pid belongs to the emitting process");
+            ck([record[@"ts"] isKindOfClass:NSString.class] && [record[@"ts"] length] == 24 &&
+               [format dateFromString:record[@"ts"]] != nil,
                "the timestamp parses as ISO-8601 UTC with milliseconds");
+            if (i == 0) ck(record[@"data"] == nil, "nil data is omitted");
             if (i == 1) {
                 ck([record[@"data"][@"mode"] isEqualToString:@"typed"] &&
                    [record[@"data"][@"host"] isEqualToString:@"host-uuid-1"],
@@ -165,9 +250,24 @@ int main(void) {
                    "the event data keeps its string values");
             }
         }
-        [NSThread sleepForTimeInterval:0.15];
+        [AIEventEmitter flushAndClose];
         NSData *after = [NSData dataWithContentsOfFile:path];
-        ck(after != nil && after.length == raw.length, "flushAndClose leaves the file stable");
+        ck([after isEqualToData:raw], "flushAndClose leaves the file stable");
+        // Rotate only the private fixture. A second emit in the same process
+        // must re-open with its sequence intact, not follow the old inode.
+        NSString *rotated = [path stringByAppendingPathExtension:@"previous"];
+        ck([[NSFileManager defaultManager] moveItemAtPath:path toPath:rotated error:NULL],
+           "the test can rotate its private log");
+        [AIEventEmitter emit:@"reopened" data:nil];
+        [AIEventEmitter flushAndClose];
+        NSUInteger count = 0;
+        NSData *snapshot = [AIEventEmitter eventSnapshotWithCount:&count error:NULL];
+        id last = snapshot ? [NSJSONSerialization JSONObjectWithData:snapshot options:0 error:NULL] : nil;
+        ck(count == 1 && [last isKindOfClass:NSDictionary.class] &&
+           [last[@"seq"] isEqual:@4] && [last[@"event"] isEqual:@"reopened"] && !stillOpen(path),
+           "reopening after rotation continues the process sequence and closes both handles");
+        ck([[NSData dataWithContentsOfFile:rotated] isEqualToData:raw],
+           "the rotated file is untouched");
         if (gFailures == 0) {
             printf("RUN PASSED (%d checks)\n", gChecks);
             return 0;
@@ -179,28 +279,207 @@ int main(void) {
 '''
 
 
+def scratch():
+    base = Path(os.environ.get("TMPDIR") or tempfile.gettempdir()).resolve(strict=True)
+    root = Path(ROOT).resolve(strict=True)
+    if not base.is_dir() or base == root or root in base.parents:
+        raise ValueError("TMPDIR must be a managed directory outside the checkout")
+    return tempfile.TemporaryDirectory(prefix="ai-events-", dir=base)
+
+
+def environment(work):
+    keep = ("HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "DEVELOPER_DIR", "TOOLCHAINS")
+    env = {k: os.environ[k] for k in keep if k in os.environ}
+    env["TMPDIR"] = str(work)
+    env["CLANG_MODULE_CACHE_PATH"] = str(Path(work) / "modules")
+    return env
+
+
+def drive(work, fixture, *args, stdout=subprocess.PIPE):
+    env = environment(work)
+    if fixture is not None:
+        env["ML_AI_EVENTS_PATH"] = str(Path(work) / fixture)
+    elif args != ("--default-path",):
+        raise ValueError("only the path resolver may omit the override")
+    return subprocess.run([str(Path(work) / "emitter"), *args], cwd=work, env=env,
+                          stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.PIPE, timeout=15)
+
+
 def compile_and_run(work, source, cc, sdk):
-    """Build the driver against `source` and run it; return (driver_rc, log)."""
-    with open(os.path.join(work, "AIEventEmitter.h"), "w", encoding="utf-8") as handle:
-        handle.write(read(EMITTER_HEADER))
-    with open(os.path.join(work, "AIEventEmitter.m"), "w", encoding="utf-8") as handle:
-        handle.write(source)
-    with open(os.path.join(work, "driver.m"), "w", encoding="utf-8") as handle:
-        handle.write(DRIVER)
-    binary = os.path.join(work, "emitter")
+    """Compile the actual CLI with only its app-dependent report source stubbed."""
+    delegate = read(APP_DELEGATE)
+    start = "static BOOL MLWriteCLIOutput("
+    end = "- (void)applicationWillFinishLaunching:"
+    if delegate.count(start) != 1 or delegate.count(end) != 1 or delegate.index(start) >= delegate.index(end):
+        return None, "missing or ambiguous production CLI boundary"
+    cli = delegate[delegate.index(start):delegate.index(end)]
+    header = read("Limelight/Stream/VideoDecoderRenderer.h")
+    policy = header[header.index("typedef struct {"):header.index("@interface VideoDecoderRenderer")]
+    renderer = read("Limelight/Stream/VideoDecoderRenderer.m")
+    emitter = renderer.index("static void MLEmitClosedVideoStall(")
+    emit_stall = renderer[emitter:renderer.index("\n}\n", emitter) + 2]
+    directory = Path(work)
+    (directory / "Window.h").write_text("#include <stdbool.h>\n" + policy + "\n" + emit_stall + "\n",
+                                        encoding="utf-8")
+    (directory / "AIEventEmitter.h").write_text(read(EMITTER_HEADER), encoding="utf-8")
+    (directory / "AIEventEmitter.m").write_text(source, encoding="utf-8")
+    builder = read("Limelight/macOS/Helpers/DiagnosticsReportBuilder.m")
+    first = builder.index("static BOOL MLIsLineBreak(")
+    last = builder.index("+ (BOOL)writeReport:", first)
+    driver = DRIVER.replace("/* production CLI */", cli)
+    driver = driver.replace("/* production report bytes */", builder[first:last])
+    (directory / "driver.m").write_text(driver, encoding="utf-8")
     built = subprocess.run(
-        [cc, "-x", "objective-c", "-fobjc-arc", "-isysroot", sdk, "-Wall", "-Werror",
-         "-mmacosx-version-min=27.0",
-         "-framework", "Foundation", os.path.join(work, "driver.m"),
-         os.path.join(work, "AIEventEmitter.m"), "-o", binary],
-        capture_output=True, text=True)
+        [cc, "-x", "objective-c", "-fobjc-arc", "-fblocks", "-isysroot", sdk, "-Wall", "-Werror",
+         "-mmacosx-version-min=27.0", "-framework", "Foundation", "driver.m", "AIEventEmitter.m",
+         "-o", "emitter"], cwd=work, env=environment(work), capture_output=True, text=True, timeout=90)
     if built.returncode != 0:
-        return None, (built.stdout + built.stderr).strip()[-1500:]
-    override = os.path.join(work, "events.jsonl")
-    env = dict(os.environ)
-    env["ML_AI_EVENTS_PATH"] = override
-    ran = subprocess.run([binary], capture_output=True, text=True, env=env)
-    return ran.returncode, (ran.stdout + ran.stderr).strip()
+        # Do not publish the toolchain environment or a transcript from CI.
+        sites = re.findall(r"(?:driver|AIEventEmitter)\.[mh]:[0-9]+:[0-9]+: (?:fatal )?error", built.stderr)
+        return None, apple_toolchain.PROBE_BUILD_FAILED_MESSAGE + ": " + ", ".join(sites[:5])
+    ran = drive(work, "events.jsonl")
+    return ran.returncode, ran.stdout.decode("utf-8", errors="replace").strip()
+
+
+def io_contract(work):
+    directory = Path(work)
+    path_only = drive(work, None, "--default-path")
+    expected = os.path.join(os.path.expanduser("~"), DEFAULT_REL)
+    check(path_only.returncode == 0 and path_only.stdout == os.fsencode(expected) + b"\n",
+          "the default path resolves without touching it")
+    for bad in ("", "relative.jsonl", "~/relative.jsonl"):
+        env = environment(work)
+        env["ML_AI_EVENTS_PATH"] = bad
+        resolved = subprocess.run([str(directory / "emitter"), "--invalid-path"], cwd=work,
+                                  env=env, capture_output=True, timeout=15)
+        check(resolved.returncode == 0 and not resolved.stdout,
+              "an invalid override never selects the real log")
+    check(drive(work, "unused", "--ordinary").returncode == 73,
+          "without the CLI flag the app continues its normal launch")
+    for args in ((), ("invalid",), ("events", "extra")):
+        ran = drive(work, "unused", "--ai-native", *args)
+        check(ran.returncode == 2 and not ran.stdout and not (directory / "unused").exists(),
+              "bad CLI arity or command does not enter the UI or emit")
+
+    def status(name, state, code, size=None, records=None):
+        ran = drive(work, name, "--ai-native", "status")
+        body = json.loads(ran.stdout)
+        check(ran.returncode == code and body.get("schema") == 1 and
+              set(body) == {"schema", "build", "event_log"} and
+              set(body["build"]) == {"git_commit", "version", "number"} and
+              body["event_log"] == {"state": state, "bytes": size, "records": records},
+              "status is a payload-free summary: " + state)
+
+    windows = drive(work, "windows.jsonl", "--windows")
+    rows = [json.loads(line) for line in (directory / "windows.jsonl").read_bytes().splitlines()]
+    fields = {"window_ms", "stall_ms", "no_decode", "no_source_submit", "received",
+              "decode_accepted", "source_submitted", "interpolated"}
+    check(windows.returncode == 0 and len(rows) == 3 and
+          all(row["event"] == "video_stall_window" for row in rows) and
+          [set(row["data"]) for row in rows] == [fields, fields | {"vt_outputs"}, fields] and
+          rows[1]["data"]["vt_outputs"] == 1 and rows[1]["data"]["decode_accepted"] == 2 and
+          [(r["data"]["no_decode"], r["data"]["no_source_submit"], r["data"]["stall_ms"])
+           for r in rows] == [(0, 1, 1000), (0, 2, 2150), (1, 0, 1000)] and
+          rows[1]["data"]["window_ms"] == 1150 and rows[1]["data"]["interpolated"] == 2,
+          "one semantic event per abnormal closed window, none for startup or recovery")
+    absent = "not-created/log.jsonl"
+    ran = drive(work, absent, "--ai-native", "events")
+    status(absent, "missing", 0)
+    check(ran.returncode == 0 and not ran.stdout and not (directory / "not-created").exists(),
+          "no log yet means an empty result, not a new file")
+    empty = directory / "empty.jsonl"
+    empty.touch(mode=0o600)
+    status(empty.name, "ready", 0, 0, 0)
+    check(not empty.stat().st_size, "status does not record itself")
+
+    name = "new/report.jsonl"
+    report = drive(work, name, "--ai-native", "report")
+    path = directory / name
+    before = path.read_bytes()
+    check(report.returncode == 0 and report.stdout == "状态：正常\n".encode() and
+          json.loads(before)["data"] == {"command": "report", "bytes": len(report.stdout)} and
+          stat.S_IMODE(path.stat().st_mode) & 0o077 == 0, "report counts UTF-8 bytes in a private log")
+    status(name, "ready", 0, len(before), 1)
+    check(path.read_bytes() == before, "requesting status leaves the snapshot byte-for-byte intact")
+    row = '{"event":"测试","seq":1,"data":{"tag":"private"}}\r\n'.encode()
+    path.write_bytes(before + row)
+    exported = drive(work, name, "--ai-native", "events")
+    after = path.read_bytes()
+    check(exported.returncode == 0 and exported.stdout == before + row and
+          after.startswith(exported.stdout) and
+          json.loads(after[len(exported.stdout):])["data"] ==
+          {"command": "events", "bytes": len(exported.stdout)},
+          "events writes the original UTF-8 and CRLF bytes before appending its audit event")
+
+    for cmd in ("events", "report", "status"):
+        reader, writer = os.pipe()
+        os.close(reader)
+        try:
+            ran = drive(work, name, "--ai-native", cmd, stdout=writer)
+        finally:
+            os.close(writer)
+        check(ran.returncode == 1 and path.read_bytes() == after,
+              "a broken stdout pipe is an output failure: " + cmd)
+
+    def rejected(fixture, reason):
+        result = drive(work, fixture, "--ai-native", "events")
+        check(result.returncode == 1 and not result.stdout and reason.encode() in result.stderr,
+              "events fails closed for " + fixture)
+        status(fixture, reason, 1)
+
+    for fixture, body in (("torn", b'{"event":'), ("bad-json", b'{bad}\n'),
+                          ("bad-utf8", b'{"event":"\xff"}\n'), ("array", b'[]\n')):
+        target = directory / fixture
+        target.write_bytes(row + body)
+        rejected(fixture, "invalid")
+        if fixture == "torn":
+            check(drive(work, fixture, "--batch").returncode == 0, "attempt appends to an interrupted log")
+        check(target.read_bytes() == row + body, "an invalid snapshot is preserved: " + fixture)
+    limit = 16 * 1024 * 1024
+    bounded = directory / "bounded"
+    for remaining in (1, 0):
+        seed = b" " * (limit - remaining - len(row)) + row
+        bounded.write_bytes(seed)
+        result = drive(work, bounded.name, "--batch")
+        check(result.returncode == 0 and bounded.read_bytes() == seed,
+              "an append that would exceed the reader limit preserves the entire snapshot")
+        status(bounded.name, "ready", 0, len(seed), 1)
+    bounded.unlink()
+    with (directory / "oversize").open("xb") as handle:
+        handle.truncate(limit + 1)
+    rejected("oversize", "too_large")
+
+    target = directory / "untouched"
+    target.write_bytes(row)
+    (directory / "symlink").symlink_to(target)
+    (directory / "via-link").symlink_to(directory, target_is_directory=True)
+    (directory / "folder").mkdir()
+    os.mkfifo(directory / "fifo", 0o600)
+    for fixture in ("symlink", "via-link/untouched", "folder", "fifo", "hardlink"):
+        if fixture == "hardlink":
+            os.link(target, directory / fixture)
+        rejected(fixture, "unavailable")
+        check(drive(work, fixture, "--batch").returncode == 0 and target.read_bytes() == row,
+              "the writer refuses unsafe destinations: " + fixture)
+    with path.open("rb") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        rejected(name, "unavailable")
+    check(path.read_bytes() == after, "an occupied log does not get an audit event")
+
+    shared = directory / "shared.jsonl"
+    shared.write_bytes(row)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: drive(work, shared.name, "--batch"), range(2)))
+    content = shared.read_bytes()
+    lines = content[len(row):].splitlines()
+    batches = {}
+    for line in lines:
+        event = json.loads(line)
+        batches.setdefault(event["pid"], []).append((event["seq"], event["data"]["ordinal"]))
+    check(all(r.returncode == 0 for r in results) and content.startswith(row) and
+          content.endswith(b"\n") and len(lines) == 48 and len(batches) == 2 and
+          all(values == [(n + 1, n) for n in range(24)] for values in batches.values()),
+          "two processes preserve the seed and append distinct ordered records without overlap")
 
 
 def once(text, needle, replacement=""):
@@ -209,17 +488,19 @@ def once(text, needle, replacement=""):
     return text.replace(needle, replacement)
 
 
-def mutation_case(cc, sdk, mutate):
-    """Apply one defect to the shipping source; return (caught, detail)."""
-    with tempfile.TemporaryDirectory() as work:
-        text = mutate(read(EMITTER_SOURCE))
-        if text is None:
-            return False, "the planted defect did not match the shipping source"
+def mutation_case(cc, sdk, old, new, expected):
+    """Only the named runtime failure counts, not a failure to build or run."""
+    with scratch() as work:
+        source = read(EMITTER_SOURCE)
+        text = once(source, old, new)
+        if text is None or text == source:
+            return False, "mutation must change exactly one anchor"
         code, log = compile_and_run(work, text, cc, sdk)
         if code is None:
-            return True, "the defect breaks the build, which is a catch: " + log[:160]
-        caught = not (code == 0 and "RUN PASSED" in log)
-        return caught, log[-160:]
+            return False, log[:160]
+        caught = (code == 1 and "RUN FAILED" in log and
+                  ("FAIL " + expected) in log.splitlines() and "RUN PASSED" not in log)
+        return caught, "exit %s; missing expected assertion: %s" % (code, expected)
 
 
 def report_result():
@@ -238,7 +519,15 @@ def main():
     cc, sdk = pair
 
     delegate = read(APP_DELEGATE)
+    renderer = read("Limelight/Stream/VideoDecoderRenderer.m")
     wiring = [
+        ('#import "AIEventEmitter.h"' in renderer and
+         renderer.count("MLEmitClosedVideoStall(completedStats);") == 1 and
+         re.search(r"if \(currentWindow\) self->_completedVideoStats = completedStats;\s*"
+                   r"os_unfair_lock_unlock\(&self->_statsLock\);\s*"
+                   r"if \(!currentWindow\) \{[^}]*break;\s*\}\s*"
+                   r"MLEmitClosedVideoStall\(completedStats\);", renderer),
+         "the stall event follows unlock and stale-stream rejection, not the timer"),
         (re.search(r"- \(void\)applicationWillFinishLaunching.*?"
                    r"MLRunAINativeCLIAndExitIfRequested\(\);.*?#ifdef DEBUG",
                    delegate, re.S) is not None,
@@ -262,87 +551,59 @@ def main():
     for ok, message in wiring:
         check(ok, message)
 
-    with tempfile.TemporaryDirectory() as work:
+    check('@"bytes": @([report lengthOfBytesUsingEncoding:NSUTF8StringEncoding])' in read(LIVE),
+          "the pasteboard event counts UTF-8 bytes, not UTF-16 code units")
+    with scratch() as work:
         code, log = compile_and_run(work, read(EMITTER_SOURCE), cc, sdk)
         if code is None:
-            check(False, "the shipping emitter does not compile:" + log)
+            check(False, "the shipping emitter does not compile: " + log)
             return report_result()
-        check(code == 0 and "RUN PASSED" in log,
-              "the shipping emitter passes every driver case"
-              if code == 0 and "RUN PASSED" in log else
-              "the shipping emitter failed a case:" + log)
-        if code != 0 or "RUN PASSED" not in log:
+        passed = re.fullmatch(r"RUN PASSED \(([0-9]+) checks\)", log)
+        check(code == 0 and passed, "the shipping emitter passes every driver case"
+              if code == 0 and passed else "the shipping emitter failed: " + log[-400:])
+        if code != 0 or not passed:
             return report_result()
-        run_line = next((line for line in log.splitlines() if line.startswith("RUN PASSED")), "")
-        checks = int(run_line.split("(")[1].split(" ")[0]) if "(" in run_line else 0
-        check(checks >= MIN_DRIVER_CHECKS,
-              "the driver runs its whole case list (%d checks in the shipped binary)" % checks
-              if checks >= MIN_DRIVER_CHECKS else
-              "the driver runs only %d of at least %d checks" % (checks, MIN_DRIVER_CHECKS))
+        checks = int(passed.group(1))
+        check(checks >= MIN_DRIVER_CHECKS, "driver checks executed: %d" % checks)
+        io_contract(work)
 
     mutations = [
-        ("the line break is dropped",
-         lambda s: once(s, '[lineData appendBytes:(const uint8_t *)"\\n" length:1];\n')),
-        ("the path is hardcoded",
-         lambda s: once(s, 'const char *override = getenv("ML_AI_EVENTS_PATH");\n')),
-        ("the data payload is dropped",
-         lambda s: once(s, 'if (data != nil) {\n        line[@"data"] = data;\n    }\n')),
-        ("the sequence resets on every event",
-         lambda s: once(s, "sequence += 1;", "sequence = 1;")),
-        ("the event field is renamed",
-         lambda s: once(s, 'line[@"event"] = event;', 'line[@"kind"] = event;')),
-        ("the pid field is dropped",
-         lambda s: once(s, "line[@\"pid\"] = @(getpid());\n")),
-        ("the timestamp format loses milliseconds",
-         lambda s: once(s, "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", "yyyy-MM-dd'T'HH:mm:ss'Z'")),
+        ("the line break is dropped", '[lineData appendBytes:(const uint8_t *)"\\n" length:1];',
+         "", "the file ends with a newline"),
+        ("the path is hardcoded", 'const char *override = getenv("ML_AI_EVENTS_PATH");',
+         'const char *override = NULL;', "the writer resolves the private fixture path before any I/O"),
+        ("the data payload is dropped", 'line[@"data"] = data;', "", "the data payload arrives intact"),
+        ("the sequence resets on every event", "sequence += 1;", "sequence = 1;",
+         "line 2 continues the sequence at 2"),
+        ("the event field is renamed", 'line[@"event"] = event;', 'line[@"kind"] = event;',
+         "line 1 is the event stream_started"),
+        ("the pid field is dropped", 'line[@"pid"] = @(getpid());', "",
+         "the pid belongs to the emitting process"),
+        ("the timestamp format loses milliseconds", "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+         "yyyy-MM-dd'T'HH:mm:ss'Z'", "the timestamp parses as ISO-8601 UTC with milliseconds"),
+        ("a new descriptor overwrites the prefix", "O_RDWR | O_APPEND | O_CREAT", "O_RDWR | O_CREAT",
+         "one line per event, no torn or merged line"),
     ]
     with ThreadPoolExecutor(max_workers=_worker_count(len(mutations))) as pool:
-        futures = [pool.submit(mutation_case, cc, sdk, mutate)
-                   for _, mutate in mutations]
-        for (label, _), future in zip(mutations, futures):
+        futures = [pool.submit(mutation_case, cc, sdk, old, new, expected)
+                   for _, old, new, expected in mutations]
+        for (label, *_), future in zip(mutations, futures):
             caught, detail = future.result()
-            check(caught,
-                  "mutation caught: %s" % label if caught else
+            check(caught, "mutation caught: %s" % label if caught else
                   "mutation missed: %s (%s)" % (label, detail))
 
-    # The wiring mutation is a fact about the project file, not the binary: delete the
-    # entry and the membership check above has to flip.
+    # A project membership mutation has no binary to run.
     pbx = read(PBX)
     deleted = once(pbx, "\t\t\t\t" + PBX_ENTRY + "\n")
     check(deleted is not None and deleted.count(PBX_ENTRY) == 0,
           "mutation caught: the project-file entry is deleted")
 
-    # The default location, end to end: no override, the file must appear where the
-    # header says an Agent looks.
-    with tempfile.TemporaryDirectory() as work:
-        with open(os.path.join(work, "driver.m"), "w", encoding="utf-8") as handle:
-            handle.write(DRIVER)
-        with open(os.path.join(work, "AIEventEmitter.h"), "w", encoding="utf-8") as handle:
-            handle.write(read(EMITTER_HEADER))
-        with open(os.path.join(work, "AIEventEmitter.m"), "w", encoding="utf-8") as handle:
-            handle.write(read(EMITTER_SOURCE))
-        binary = os.path.join(work, "emitter")
-        built = subprocess.run(
-            [cc, "-x", "objective-c", "-fobjc-arc", "-isysroot", sdk, "-Wall", "-Werror",
-             "-mmacosx-version-min=27.0",
-             "-framework", "Foundation", os.path.join(work, "driver.m"),
-             os.path.join(work, "AIEventEmitter.m"), "-o", binary],
-            capture_output=True, text=True)
-        default_path = os.path.join(os.path.expanduser("~"), DEFAULT_REL)
-        if os.path.exists(default_path):
-            os.remove(default_path)
-        env = dict(os.environ)
-        env.pop("ML_AI_EVENTS_PATH", None)
-        env["ML_AI_EVENTS_EXPECT"] = default_path
-        ran = subprocess.run([binary], capture_output=True, text=True, env=env)
-        check(built.returncode == 0 and ran.returncode == 0 and
-              "RUN PASSED" in ran.stdout and os.path.exists(default_path),
-              "with no override the events land at ~/Library/Logs/Moonlight/ai-events.jsonl")
-        if os.path.exists(default_path):
-            os.remove(default_path)
-
     return report_result()
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, subprocess.TimeoutExpired, KeyError, ValueError, TypeError) as error:
+        check(False, "event probe did not complete: " + type(error).__name__)
+        sys.exit(report_result())

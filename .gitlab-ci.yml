@@ -96,7 +96,7 @@ audit:python:
   script:
     - |
       set -euo pipefail
-      venv_dir="$(mktemp -d /tmp/moonlight-gitlab-gates.XXXXXX)"
+      venv_dir="$(mktemp -d "${TMPDIR:?missing managed job directory}/moonlight-gitlab-gates.XXXXXX")"
       trap 'rm -rf "$venv_dir"' EXIT
       # The parser bootstrap lives in a script so both jobs that need it fail the
       # same loud way: pipelines 1017 and 1020 both died on a pip TLS failure against
@@ -228,8 +228,10 @@ build-app:
     # acceptance claim could not be pinned to a binary. --print-sha prints nothing when
     # HEAD is unreadable, and the plist baseline is then the word `unknown`.
     - GIT_SHA_RESOLVED="$(sh Limelight/build-number.sh --print-sha)"
+    - test -n "$BUILD_NUMBER_RESOLVED" && test -n "$GIT_SHA_RESOLVED"
+    - test "$GIT_SHA_RESOLVED" = "$CI_COMMIT_SHA"
     - export GIT_SHA_RESOLVED
-    - echo "resolved ML_GIT_SHA=${GIT_SHA_RESOLVED:-unknown}"
+    - echo "resolved ML_GIT_SHA=$GIT_SHA_RESOLVED"
     # libs/ is gitignored and is not an artifact of download-deps: a build in a
     # fresh slot would otherwise compile moonlight-common with no openssl header
     # path at all (job 10544, pipeline 1449, died on <openssl/evp.h>). The shared
@@ -238,7 +240,9 @@ build-app:
     # verifies evp.h opens through both spellings.
     - zsh scripts/download-frameworks.sh
     - python3 scripts/ci/native-framework-sbom.py --verify moonlight-native-frameworks.cdx.json
-    - xcodebuild
+    # Run both transcript audits here. Raw compiler output (including possible
+    # build-phase environment exports) must not cross the job boundary.
+    - python3 -I -B scripts/ci/checked-build.py
         -project "$XCODE_PROJECT"
         -scheme "$XCODE_SCHEME"
         -configuration "$CONFIGURATION"
@@ -247,14 +251,12 @@ build-app:
         CODE_SIGN_IDENTITY="-"
         CODE_SIGNING_REQUIRED=NO
         BUILD_NUMBER="$BUILD_NUMBER_RESOLVED"
-        ML_GIT_SHA="${GIT_SHA_RESOLVED:-unknown}"
-        clean build 2>&1 | tee build.log | xcpretty --report junit
+        ML_GIT_SHA="$GIT_SHA_RESOLVED"
+        clean build
   artifacts:
-    when: always
+    when: on_success
     paths:
       - $DERIVED_DATA_PATH/Build/Products/$CONFIGURATION/MoonlightEnhanced.app
-      - build.log
-      - build/reports/
     expire_in: 1 week
   rules: *pipeline_rules
 
@@ -294,12 +296,6 @@ test-app:
     - set -euo pipefail
     - bash scripts/integration-test.sh
         "$DERIVED_DATA_PATH/Build/Products/$CONFIGURATION/MoonlightEnhanced.app"
-        2>&1 | tee test-integration.log
-  artifacts:
-    when: always
-    paths:
-      - test-integration.log
-    expire_in: 1 week
   rules: *pipeline_rules
 
 # Build-log and binary-level coverage, wired to the exact files that gave the
@@ -323,9 +319,10 @@ audit:sources:
     - set -euo pipefail
     - app="$DERIVED_DATA_PATH/Build/Products/$CONFIGURATION/MoonlightEnhanced.app"
     - test -d "$app"
+    # build-app already ran these against the full transcript, before upload.
+    # Keep their independent fixtures and the linked-binary checks here.
     - python3 scripts/build-warning-audit.py --self-test
-    - python3 scripts/build-warning-audit.py --log build.log
-    - python3 scripts/source-membership-audit.py --build-log build.log
+    - python3 scripts/source-membership-audit.py --self-test
     - arch="$(uname -m)"
     - python3 scripts/compiled-source-audit.py "$app/Contents/MacOS/MoonlightEnhanced" --arch "$arch" --self-test
     - python3 scripts/compiled-source-audit.py "$app/Contents/MacOS/MoonlightEnhanced" --arch "$arch"
@@ -496,17 +493,8 @@ audit:deep:
     # build-app runs (538a23be fixed the Release path; pipeline 1534 job 11240 died
     # on <openssl/evp.h> here).
     - zsh scripts/download-frameworks.sh
-    # The probe writes into one job-local directory so a red run can keep its
-    # field: report.json, probe-stderr.txt and the pane captures survive the
-    # cleanup_file_variables step (pipeline 1687 job 12613 died with the probe
-    # directory under the runner's temp, which is gone with the slot).
-    - export ML_RENDER_PROBE_OUT_DIR="$CI_PROJECT_DIR/probe-output"
+    - unset ML_RENDER_PROBE_OUT_DIR
     - bash -eo pipefail -x < gates-deep.txt
-  artifacts:
-    when: always
-    paths:
-      - probe-output
-    expire_in: 7 days
 
 # The full assertion battery: every guard we rely on is broken on purpose and
 # shown to be caught. Measured at 71 minutes (146 cases) on a clean local tree,
@@ -550,7 +538,7 @@ mutation-battery:
   script:
     - |
       set -euo pipefail
-      venv_dir="$(mktemp -d /tmp/moonlight-battery-venv.XXXXXX)"
+      venv_dir="$(mktemp -d "${TMPDIR:?missing managed job directory}/moonlight-battery-venv.XXXXXX")"
       trap 'rm -rf "$venv_dir"' EXIT
       # Same bootstrap as `audit:python`: the battery's judge imports the parser
       # through `constraints-audit.py`, so a parser that did not install would send
@@ -608,7 +596,7 @@ package-dmg:
     - |
       for image in build/*.dmg; do
         python3 scripts/dmg-audit.py "$image" \
-          --version "$expected_version" --build "$expected_build"
+          --version "$expected_version" --build "$expected_build" --commit "$CI_COMMIT_SHA"
       done
   artifacts:
     paths:

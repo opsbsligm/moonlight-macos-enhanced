@@ -555,6 +555,12 @@ static BOOL ReportVideoWindowIsFresh(DiagnosticsFeatureState *state) {
     return state.videoMeasurementWindowMs >= 1000 && state.videoMeasurementAgeMs <= 1500;
 }
 
+// Missing timing on an active streak is not a measured recovery.
+static BOOL ReportVideoStallIsMeasured(DiagnosticsFeatureState *state) {
+    return state.videoStallDurationMs > 0 ||
+           (state.videoNoDecodeWindows == 0 && state.videoNoSourceSubmitWindows == 0);
+}
+
 static NSString *ReportRenderedFps(DiagnosticsFeatureState *state) {
     if (!ReportVideoWindowIsFresh(state)) {
         return @"unavailable";
@@ -598,6 +604,19 @@ static NSString *ReportRenderedFps(DiagnosticsFeatureState *state) {
                           ReportRenderedFps(state), state.jitterMs,
                           (double)state.receivedBytes / (1024.0 * 1024.0),
                           state.videoFormatName.length > 0 ? state.videoFormatName : @"unknown"]];
+        if (state.videoMeasurementWindowMs >= 1000) {
+            NSString *stall = ReportVideoStallIsMeasured(state)
+                ? [NSString stringWithFormat:@"%llums", (unsigned long long)state.videoStallDurationMs]
+                : @"unavailable";
+            [lines addObject:[NSString stringWithFormat:
+                              @"last closed window (%@): consecutive no-decode=%u "
+                              @"no-source-submit=%u stall=%@",
+                              ReportVideoWindowIsFresh(state) ? @"fresh" : @"stale",
+                              state.videoNoDecodeWindows, state.videoNoSourceSubmitWindows, stall]];
+            NSString *outputs = state.hasDecoderOutputCount ? @(state.decoderOutputFrames).stringValue : @"unavailable";
+            [lines addObject:[NSString stringWithFormat:@"decode submissions=%u VT outputs=%@ source submissions=%u interpolated submissions=%u",
+                              state.decodedFrames, outputs, state.renderedFrames, state.interpolatedSubmissions]];
+        }
     }
 
     if (!state.hasReconnectState) {
@@ -755,6 +774,18 @@ static NSString *MachineParamState(DiagnosticsFeatureParam *param, double effect
                               state.videoMeasurementWindowMs]];
             [lines addObject:[NSString stringWithFormat:@"ml.video.measurement_age_ms=%llu",
                               state.videoMeasurementAgeMs]];
+            if (state.hasDecoderOutputCount) {
+                [lines addObject:[NSString stringWithFormat:@"ml.video.window.vt_outputs=%u", state.decoderOutputFrames]];
+            }
+            [lines addObject:[NSString stringWithFormat:@"ml.video.window.interpolated=%u", state.interpolatedSubmissions]];
+            [lines addObject:[NSString stringWithFormat:@"ml.video.window.no_decode=%u",
+                              state.videoNoDecodeWindows]];
+            [lines addObject:[NSString stringWithFormat:@"ml.video.window.no_source_submit=%u",
+                              state.videoNoSourceSubmitWindows]];
+            if (ReportVideoStallIsMeasured(state)) {
+                [lines addObject:[NSString stringWithFormat:@"ml.video.window.stall_ms=%llu",
+                                  (unsigned long long)state.videoStallDurationMs]];
+            }
             // Match the stream health observer's maximum age for a fresh window.
             BOOL fresh = ReportVideoWindowIsFresh(state);
             [lines addObject:[NSString stringWithFormat:@"ml.video.receive.fresh=%@", ReportYesNo(fresh)]];
@@ -1080,13 +1111,9 @@ static NSString *MachineParamState(DiagnosticsFeatureParam *param, double effect
     return body;
 }
 
-// Every separator Python's `str.splitlines()` breaks a line on, except LF itself -- LF is the
-// run boundary rather than a match. The acceptance checker reads a report in universal-newline
-// text mode and splits its machine block with `str.splitlines()`, and those two disagree: text
-// mode folds only CR and CRLF, while `splitlines()` also breaks on VT, FF, FS, GS, RS, NEL and
-// the two Unicode separators. A report carrying any of them would hash as one text and parse as
-// more lines than that text holds, so the byte the hash covers and the line a key came from
-// would stop describing the same file. Folding all of them to LF leaves one canonical shape.
+// Fold non-LF line separators at export only. The checker hashes the original
+// UTF-8 bytes; accepting CRLF input does not make its digest interchangeable
+// with LF. Keep legacy splitlines() readers on the same record boundaries.
 static BOOL MLIsLineBreak(unichar character) {
     return character == '\r' || character == '\v' || character == '\f' ||
            character == 0x1C || character == 0x1D || character == 0x1E ||

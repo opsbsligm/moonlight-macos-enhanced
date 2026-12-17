@@ -97,7 +97,6 @@ fi
 
 echo ""
 echo "5. Launch test (5 second smoke test)"
-LAUNCH_LOG="$(mktemp "${TMPDIR:-/tmp}/moonlight-launch.XXXXXX")"
 LAUNCH_PID=""
 cleanup_launch() {
   if [[ -n "$LAUNCH_PID" ]]; then
@@ -111,12 +110,11 @@ cleanup_launch() {
     kill -KILL "$LAUNCH_PID" 2>/dev/null || true
     wait "$LAUNCH_PID" 2>/dev/null || true
   fi
-  rm -f "$LAUNCH_LOG"
 }
 trap cleanup_launch EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-"$APP_PATH/Contents/MacOS/$EXECUTABLE" > "$LAUNCH_LOG" 2>&1 &
+"$APP_PATH/Contents/MacOS/$EXECUTABLE" > /dev/null 2>&1 &
 LAUNCH_PID=$!
 sleep 5
 
@@ -124,8 +122,10 @@ if kill -0 "$LAUNCH_PID" 2>/dev/null; then
   echo "  PASS: App launched and running"
   PASS=$((PASS + 1))
 else
-  echo "  FAIL: App did not stay running"
-  tail -20 "$LAUNCH_LOG"
+  launch_status=0
+  wait "$LAUNCH_PID" || launch_status=$?
+  LAUNCH_PID=""
+  echo "  FAIL: App did not stay running (exit $launch_status)"
   FAIL=$((FAIL + 1))
 fi
 cleanup_launch

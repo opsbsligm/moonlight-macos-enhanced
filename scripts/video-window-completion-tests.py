@@ -29,8 +29,8 @@ jump, never again for a window it has already seen.
 
 Reading the number is the other half, so the wiring is checked as well: the
 receive thread has to feed the previously closed window forward when it closes
-the next one, the closed window has to be published as an atomic snapshot the
-poller can read, the diagnostics have to read that snapshot rather than the live
+the next one without recursively acquiring the stats lock. The poller must take
+that lock to copy the snapshot, the diagnostics have to read it rather than the live
 counters, and they have to gate it on freshness and on a watermark that advances
 only past a newer window so a repeated tick reports nothing twice.
 """
@@ -97,7 +97,12 @@ def compiled(source, work, name, cc, sdk):
     built = subprocess.run(command, capture_output=True, text=True)
     if built.returncode != 0:
         return None, (built.stdout + built.stderr).strip()[-1600:]
-    ran = subprocess.run([os.path.join(work, name)], capture_output=True, text=True)
+    try:
+        ran = subprocess.run([os.path.join(work, name)], capture_output=True, text=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        return None, "window probe did not finish in 10 seconds"
+    if ran.returncode:
+        return None, "probe exited %d: %s" % (ran.returncode, (ran.stdout + ran.stderr).strip()[-1200:])
     return ran.stdout, (ran.stdout + ran.stderr).strip()[-1600:]
 
 
@@ -141,15 +146,36 @@ static VideoStats mk(uint64_t start, uint64_t end,
     return s;
 }
 
-// Close a receive window the way the receive thread does, handing the previously
-// closed window forward as the adjacency and streak source.
-static VideoStats close_(uint64_t start, uint64_t end,
+// Run the renderer's close expression while locked, and its getter only after
+// unlocking. Passing 'previous' directly to the math missed recursive reads.
+#import <os/lock.h>
+@interface WindowProbe : NSObject {
+@public
+    os_unfair_lock _statsLock;
+    VideoStats _completedVideoStats;
+}
+@property(nonatomic, readonly) VideoStats completedVideoStats;
+@end
+
+@implementation WindowProbe
+@@GETTER@@
+@end
+
+static VideoStats close_(uint64_t start, uint64_t now,
                          uint32_t total, uint32_t received, uint32_t decoded,
                          uint32_t rendered, uint32_t interp, uint64_t bytes,
                          VideoStats previous) {
-    VideoStats s = mk(start, end, total, received, decoded, rendered, interp, bytes);
-    MLFinishVideoWindow(&s, end, previous);
-    return s;
+    WindowProbe *self = [WindowProbe new];
+    self->_statsLock = OS_UNFAIR_LOCK_INIT;
+    VideoStats completedStats = mk(start, now, total, received, decoded, rendered, interp, bytes);
+    os_unfair_lock_lock(&self->_statsLock);
+    self->_completedVideoStats = previous;
+    @@CLOSE@@
+    self->_completedVideoStats = completedStats;
+    os_unfair_lock_unlock(&self->_statsLock);
+    VideoStats result = self.completedVideoStats;
+    [self release];
+    return result;
 }
 
 // One finished window, printed as the two streak counts, the stall start, and the
@@ -251,12 +277,24 @@ int main(void) {
 """
 
 
-def build(cc, sdk, work, name, struct, finish_fn, fresh_fn, warn_fn):
-    source = (DRIVER.replace("@@STRUCT@@", struct)
-                   .replace("@@FINISH@@", finish_fn)
-                   .replace("@@FRESH@@", fresh_fn)
-                   .replace("@@WARN@@", warn_fn))
+def build(cc, sdk, work, name, driver, finish_fn, fresh_fn, warn_fn):
+    source = (driver.replace("@@FINISH@@", finish_fn)
+                    .replace("@@FRESH@@", fresh_fn)
+                    .replace("@@WARN@@", warn_fn))
     return compiled(source, work, name, cc, sdk)
+
+
+def locked_close_statement(renderer):
+    # Reject getter dispatch before running the probe: a recursive unfair lock
+    # can terminate the process, which is not a useful negative test in CI.
+    window = brace_span(renderer, renderer.index(
+        "if (now - self->_activeWndVideoStats.measurementStartTimestamp >= 1000)"))
+    calls = re.findall(r"^\s*(MLFinishVideoWindow\([^;]*\);)", window, re.M)
+    if calls != ["MLFinishVideoWindow(&completedStats, now, self->_completedVideoStats);"]:
+        return None
+    if re.search(r"\bself\s*\.\s*completedVideoStats\b|\[\s*self\s+completedVideoStats\s*\]", renderer):
+        return None
+    return calls[0]
 
 
 def main():
@@ -287,16 +325,31 @@ def main():
           "the warn decision is one named inline function")
 
     # --- the receive thread feeds the previous closed window forward ----------
-    check("MLFinishVideoWindow(&completedStats, now, self.completedVideoStats);" in renderer,
-          "closing a window hands the previously closed window forward as the streak source")
-    check("self.completedVideoStats = completedStats;" in renderer,
-          "the closed window is published as the last-completed snapshot")
+    close = locked_close_statement(renderer)
+    check(close is not None,
+          "rollover reads the previous window directly, never via the locking getter")
+    if close is None:
+        return finish()
+    recursive = renderer.replace(close, close.replace("self->_completedVideoStats",
+                                                     "self.completedVideoStats"), 1)
+    check(recursive != renderer and locked_close_statement(recursive) is None,
+          "routing the close through the getter is rejected before it can re-lock")
+    check(re.search(r"os_unfair_lock_lock\(&self->_statsLock\);\s*"
+                    r"BOOL currentWindow = streamGeneration == self->_streamGeneration;\s*"
+                    r"if \(currentWindow\) self->_completedVideoStats = completedStats;\s*"
+                    r"os_unfair_lock_unlock\(&self->_statsLock\);", renderer),
+          "the closed window is published under the lock only for its own stream")
     check("memset(&self->_activeWndVideoStats, 0, sizeof(VideoStats));" in renderer,
           "the live window is fully zeroed on close, so a reset cannot carry a stale streak")
     getter = brace_span(renderer, renderer.index("- (VideoStats)completedVideoStats"))
     check("@property(nonatomic, readonly) VideoStats completedVideoStats;" in header
-          and "os_unfair_lock_lock(&_statsLock);" in getter,
-          "the completed-window snapshot is copied under _statsLock (the header keeps the matching nonatomic attribute), so the poller never reads half a window")
+          and re.search(r"os_unfair_lock_lock\(&_statsLock\);\s*"
+                        r"VideoStats stats = _completedVideoStats;\s*"
+                        r"os_unfair_lock_unlock\(&_statsLock\);\s*return stats;", getter),
+          "the poller copies the whole snapshot between lock and unlock")
+    driver = (DRIVER.replace("@@STRUCT@@", struct)
+                    .replace("@@GETTER@@", getter)
+                    .replace("@@CLOSE@@", close))
 
     # --- the diagnostics report the snapshot, gated and deduped ---------------
     check("VideoStats closed = renderer.completedVideoStats;" in diag,
@@ -319,7 +372,7 @@ def main():
     # --- play the shipping window math ----------------------------------------
     cc, sdk = apple_toolchain.clang_and_sdk("video window completion")
     with tempfile.TemporaryDirectory() as work:
-        rows, log = build(cc, sdk, work, "window", struct, finish_fn, fresh_fn, warn_fn)
+        rows, log = build(cc, sdk, work, "window", driver, finish_fn, fresh_fn, warn_fn)
         check(rows is not None,
               "the shipping window functions compile" if rows is not None
               else "the shipping window functions must compile:%s" % log)
@@ -389,7 +442,7 @@ def main():
     tight = fresh_fn.replace("nowMs - endMs <= 1500", "nowMs - endMs < 1500", 1)
     check(tight != fresh_fn, "the mutation that tightens the fresh band has to be a real edit")
     with tempfile.TemporaryDirectory() as work:
-        mut, log = build(cc, sdk, work, "mut_fresh", struct, finish_fn, tight, warn_fn)
+        mut, log = build(cc, sdk, work, "mut_fresh", driver, finish_fn, tight, warn_fn)
         check(mut is not None,
               "the mutation that tightens the fresh band compiles" if mut is not None
               else "the mutation that tightens the fresh band must compile:%s" % log)
@@ -403,7 +456,7 @@ def main():
     loose = warn_fn.replace("windows / 4 > seen / 4", "windows / 4 >= seen / 4", 1)
     check(loose != warn_fn, "the mutation that re-reports without a jump has to be a real edit")
     with tempfile.TemporaryDirectory() as work:
-        mut, log = build(cc, sdk, work, "mut_warn", struct, finish_fn, fresh_fn, loose)
+        mut, log = build(cc, sdk, work, "mut_warn", driver, finish_fn, fresh_fn, loose)
         check(mut is not None,
               "the mutation that re-reports without a jump compiles" if mut is not None
               else "the mutation that re-reports without a jump must compile:%s" % log)

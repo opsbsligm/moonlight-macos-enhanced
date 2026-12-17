@@ -390,8 +390,7 @@ jobs:
         # The commit identity needs the same injection for the same reason. Without it the
         # shipped bundle keeps the `unknown` baseline in Version.xcconfig, and a report
         # exported from a mirror build cannot say which commit it was taken from.
-        echo "GIT_SHA_RESOLVED=$(sh Limelight/build-number.sh --print-sha)" >> "$GITHUB_ENV"
-        echo "resolved ML_GIT_SHA=$(sh Limelight/build-number.sh --print-sha)"
+        test "$(sh Limelight/build-number.sh --print-sha)" = "$GITHUB_SHA"
 
     - name: Verify input concurrency invariants
       # The pointer delta handoff between the GameController callback queue and
@@ -1121,25 +1120,7 @@ jobs:
       # the ratio leaves is a fixture, not a comment.
       # One line, not a folded one: scripts/local-gates.sh builds its list out of this file
       # line by line, and a flag on its own line is a flag the local sweep never passes.
-      run: python3 scripts/leak-audit.py --timeout 900 --growth --growth-cycles 16 --report build/leaks-sweep.txt
-
-    - name: Upload ${{ matrix.variant }} leak sweep
-      # The refusal names the rule and prints the offending blocks; the report is the part
-      # nobody can rebuild, because the machine that produced it is a runner that no longer
-      # exists by the time the log is read. `if: always()` so the report survives the very
-      # run that needs it, and `warn` rather than `error` because a host with no `leaks`
-      # refuses before any report is written, and that refusal must stay the failure.
-      # The glob is the point: `--growth` writes the longer sweep next to the shorter one (see
-      # sibling_report), and the run of 2026-09-25 that refused correct code could only be
-      # attributed an hour later because the artifact carried the 1-visit sweep while the surplus
-      # lived in the 6-visit one, which was never uploaded and is unreproducible after the runner.
-      if: always()
-      uses: actions/upload-artifact@v7
-      with:
-        name: Moonlight-macOS-leaks-${{ matrix.variant }}
-        path: build/leaks-sweep*.txt
-        if-no-files-found: warn
-        retention-days: 7
+      run: python3 scripts/leak-audit.py --timeout 900 --growth --growth-cycles 16
 
     - name: Verify who keeps a host alive, and what that costs
       # The Debug product the two steps above built is asked one question that neither can ask:
@@ -1187,7 +1168,7 @@ jobs:
     - name: Build ${{ matrix.display_name }} package
       run: |
         set -o pipefail
-        xcodebuild -project Moonlight.xcodeproj \
+        python3 -I -B scripts/ci/checked-build.py -project Moonlight.xcodeproj \
           -scheme "Moonlight for macOS" \
           -configuration Release \
           -derivedDataPath build \
@@ -1198,29 +1179,13 @@ jobs:
           CODE_SIGNING_REQUIRED=NO \
           CODE_SIGNING_ALLOWED=NO \
           BUILD_NUMBER="$BUILD_NUMBER_RESOLVED" \
-          ML_GIT_SHA="${GIT_SHA_RESOLVED:-unknown}" \
-          build 2>&1 | tee "build-${{ matrix.variant }}.log"
+          ML_GIT_SHA="$GITHUB_SHA" \
+          build
 
-    - name: Fail on warnings in project sources
-      # The rule lives in scripts/build-warning-audit.py rather than in this shell, and the
-      # reason is this file: scripts/local-gates.sh builds its list out of the python3 calls
-      # below, so a check written as grep here never reached that list and never ran on any
-      # laptop. The one gate that would have caught a warning in a first-party Swift file was
-      # the gate that only ran after a push, next to a local build log that already contained
-      # the line. Vendored sources keep their own diagnostics; first-party code stays clean.
+    - name: Verify warning and source membership checks
       run: |
         python3 scripts/build-warning-audit.py --self-test
-        python3 scripts/build-warning-audit.py --log "build-${{ matrix.variant }}.log"
-
-    - name: Fail on a source file nothing compiled
-      # Membership is the question "will this file ever reach a binary", and this
-      # project's project file cannot answer it: its one membership-exception set is
-      # attached to no target, so those 137 entries neither include nor exclude anything,
-      # and the build log shows all 93 implementation files under them compiling anyway.
-      # The audit reads the transcript when it has one, and this is the only job that has
-      # one -- the audit job's copy of the step settles only what a project file can
-      # prove, which is an exclusion a target really carries.
-      run: python3 scripts/source-membership-audit.py --build-log "build-${{ matrix.variant }}.log"
+        python3 scripts/source-membership-audit.py --self-test
 
     - name: Verify ${{ matrix.variant }} binary slices
       run: |
@@ -1315,7 +1280,7 @@ jobs:
       run: |
         python3 scripts/dmg-audit.py \
           "dist/Moonlight-macOS-Enhanced-${{ matrix.variant }}.dmg" \
-          --build "$BUILD_NUMBER_RESOLVED" --write-checksums
+          --build "$BUILD_NUMBER_RESOLVED" --commit "$GITHUB_SHA" --write-checksums
 
     - name: Upload ${{ matrix.variant }} app artifact
       uses: actions/upload-artifact@v7
@@ -1535,7 +1500,7 @@ jobs:
         echo "arm64 slice build: $expected_build"
         python3 scripts/dmg-audit.py \
           "dist/Moonlight-macOS-Enhanced-universal.dmg" \
-          --build "$expected_build" --write-checksums
+          --build "$expected_build" --commit "$GITHUB_SHA" --write-checksums
 
     - name: Upload universal DMG checksum
       uses: actions/upload-artifact@v7
@@ -1601,20 +1566,16 @@ jobs:
       # Run it on a cold cache so every file is really analysed.
       run: |
         set -o pipefail
-        xcodebuild \
+        python3 -I -B scripts/ci/checked-build.py \
           -project Moonlight.xcodeproj \
           -scheme "Moonlight for macOS" \
           -configuration Debug \
           -destination 'platform=macOS,arch=arm64' \
           -derivedDataPath "$RUNNER_TEMP/analyze" \
-          analyze 2>&1 | tee "$RUNNER_TEMP/analyze.log"
+          analyze
 
-    - name: Verify no finding was added
-      # Compared against scripts/analyzer-baseline.json by file, checker and message
-      # shape. The audit refuses a sweep that did not run, because an analyzer that
-      # analysed nothing reports nothing, and this repository has twice mistaken that
-      # silence for cleanliness.
-      run: python3 scripts/analyzer-audit.py --log "$RUNNER_TEMP/analyze.log"
+    - name: Verify the analyzer baseline checker
+      run: python3 scripts/analyzer-audit.py --self-test
 
     - name: Type-check the project sources against this image's SDK
       # The analyzer reads the tree; this compiles it. A property declared only in a
@@ -1642,24 +1603,6 @@ jobs:
       run: |
         python3 scripts/swift-typecheck.py --self-test
         python3 scripts/swift-typecheck.py --derived "$RUNNER_TEMP/analyze"
-
-    - name: Upload the analyzer transcript
-      # The baseline is keyed by file, checker and message shape, so a different
-      # clang can legitimately disagree about a finding. The transcript is what
-      # makes that arguable instead of mysterious, and it is the only record of a
-      # sweep that no longer exists once the runner is gone.
-      if: failure()
-      # The same version as every other upload in this file. A tag resolves per job,
-      # so a step left behind on an older major keeps working while it quietly runs
-      # different code from the steps that consume what it wrote -- and the major
-      # GitHub retires is the one that turns this step's failure() path into a second,
-      # unrelated red job. workflow-audit rule WF025 keeps the file on one version.
-      uses: actions/upload-artifact@v7
-      with:
-        name: analyzer-transcript
-        path: ${{ runner.temp }}/analyze.log
-        if-no-files-found: error
-        retention-days: 14
 
   build:
     timeout-minutes: 10  # it reads three job results and prints them

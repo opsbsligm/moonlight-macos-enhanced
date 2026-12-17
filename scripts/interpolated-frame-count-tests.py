@@ -288,7 +288,7 @@ def main():
     check(closed is not None, "the measurement window still closes and reports")
     window = closed.group(1) if closed else ""
     check("completedStats = self->_activeWndVideoStats;" in window and
-          "MLFinishVideoWindow(&completedStats, now, self.completedVideoStats);" in window,
+          "MLFinishVideoWindow(&completedStats, now, self->_completedVideoStats);" in window,
           "the window publishes rates from the captured counts before resetting")
     rates = brace_span(header, header.index("static inline void MLFinishVideoWindow("))
     check("interpolatedFps = (float)(window->interpolatedFrames * perSecond);" in rates,

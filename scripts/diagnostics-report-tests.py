@@ -55,6 +55,7 @@ import hashlib
 import importlib.util
 from concurrent.futures import ThreadPoolExecutor
 
+sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import apple_toolchain
 
@@ -95,6 +96,22 @@ def check(ok, message):
     print("%s %s" % ("ok  " if ok else "FAIL", message))
     if not ok:
         failures.append(message)
+
+
+def scratch():
+    base = os.path.realpath(os.environ.get("TMPDIR") or tempfile.gettempdir())
+    repo = os.path.realpath(ROOT)
+    if not os.path.isdir(base) or os.path.commonpath((repo, base)) == repo:
+        raise ValueError("report fixtures need a managed directory outside the checkout")
+    return tempfile.TemporaryDirectory(prefix="report-probe-", dir=base)
+
+
+def probe_environment(work):
+    keep = ("HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "DEVELOPER_DIR", "TOOLCHAINS")
+    env = {key: os.environ[key] for key in keep if key in os.environ}
+    env["TMPDIR"] = os.path.realpath(work)
+    env["CLANG_MODULE_CACHE_PATH"] = os.path.join(work, "modules")
+    return env
 
 
 def _worker_count(job_count, ceiling=4):
@@ -175,8 +192,8 @@ def acceptance_checker():
 def grade_text(module, text):
     """Hand the exported bytes to the checker's own parser. Returns `(accepted, detail)`.
 
-    Text mode is not a convenience: it is how the checker reads a report off disk, so a separator
-    the builder failed to fold would break lines here that the hashed bytes still count as one.
+    Read UTF-8 without universal newline conversion, just like the checker. A digest binds
+    the exact exported bytes, not a line-ending-normalized copy.
     """
     try:
         machine = module.parse_machine(text)
@@ -194,7 +211,7 @@ def export_with(source, cc, sdk, inventory_source=None):
     whether a defect is visible from its side. The bytes come back as text rather than paths
     because the working directory is gone by the time the caller reads them.
     """
-    with tempfile.TemporaryDirectory() as work:
+    with scratch() as work:
         dump = os.path.join(work, "export.txt")
         acceptance = os.path.join(work, "acceptance.txt")
         code, log = compile_and_run(source, work, cc, sdk, inventory_source, dump_path=dump,
@@ -205,7 +222,7 @@ def export_with(source, cc, sdk, inventory_source=None):
         def saved(path):
             if not os.path.exists(path):
                 return None
-            with open(path, encoding="utf-8") as handle:
+            with open(path, encoding="utf-8", newline="") as handle:
                 return handle.read()
         return code, log, saved(dump), saved(acceptance)
 
@@ -262,10 +279,21 @@ def read(rel):
         return handle.read()
 
 
+def window_probe_header():
+    """Compile the actual renderer math and report collection, without importing AppKit."""
+    header = read("Limelight/Stream/VideoDecoderRenderer.h")
+    policy = header[header.index("typedef struct {"):header.index("@interface VideoDecoderRenderer")]
+    snapshot = read(STREAM_DIAG)
+    start = snapshot.index("static void MLMeasureClosedVideoWindow(")
+    collector = snapshot[start:snapshot.index("\n}\n", start) + 2]
+    return "#include <stdbool.h>\n" + policy + "\n" + collector + "\n"
+
+
 DRIVER = r'''
 #import <Foundation/Foundation.h>
 #import <CommonCrypto/CommonDigest.h>
 #import "DiagnosticsReportBuilder.h"
+#import "ClosedVideoWindow.h"
 #import "InputDiagnosticsLedger.h"
 #import "MLControllerInventory.h"
 #import "moonlight-common/moonlight-common-c/src/Limelight.h"
@@ -914,6 +942,7 @@ int main(void) {
               [machineText rangeOfString:@"ml.reconnect.present=no"].location != NSNotFound,
               "a report taken before anything ran says which blocks have nothing to read");
         check([machineText rangeOfString:@"ml.video.frames"].location == NSNotFound &&
+              ![machineText containsString:@"ml.video.window."] &&
               ![machineText containsString:@"ml.video.measurement_window_ms="] &&
               [machineText rangeOfString:@"ml.reconnect.attempt="].location == NSNotFound,
               "an unmeasured counter is absent rather than zero -- a checker that read "
@@ -980,6 +1009,7 @@ int main(void) {
         check([firstFrame containsString:@"ml.video.frames.received=1\n"] &&
               ![firstFrame containsString:@"ml.video.fps="] &&
               ![firstFrame containsString:@"ml.video.receive."] &&
+              ![firstFrame containsString:@"ml.video.window."] &&
               ![firstFrame containsString:@"ml.video.measurement_window_ms="],
               "one frame in the first millisecond cannot establish a receive rate");
         presentationState.receivedFrames = 36;
@@ -1019,6 +1049,83 @@ int main(void) {
                                  .lines componentsJoinedByString:@"\n"];
         check([staleDetail containsString:@"rendered=60 fps=unavailable "],
               "old render counts remain inspectable without implying a live rate");
+
+        // Run the actual close, collection, formatter, redaction and character cap.
+        // Deliberately skip observing the first window. Re-reading the second
+        // one must not advance the streak or add timer/export age to the stall.
+        NSString *(^closedReport)(VideoStats, uint64_t) = ^NSString *(VideoStats stats, uint64_t now) {
+            DiagnosticsFeatureState *state = DiagnosticsFeatureState.new;
+            state.hasVideoStats = YES;
+            state.receivedFrames = stats.receivedFrames;
+            state.decodedFrames = stats.decodedFrames;
+            state.renderedFrames = stats.renderedFrames;
+            MLMeasureClosedVideoWindow(state, stats, now);
+            return [DiagnosticsReportBuilder reportFromSections:@[
+                [DiagnosticsReportBuilder featureStateSectionWithState:state],
+                [DiagnosticsReportBuilder machineStateSectionWithState:state snapshot:nil]]];
+        };
+        VideoStats firstWindow = {.measurementStartTimestamp = 10000, .receivedFrames = 36,
+                            .decodedFrames = 36, .interpolatedFrames = 30};
+        MLFinishVideoWindow(&firstWindow, 11000, (VideoStats){0});
+        VideoStats secondWindow = {.measurementStartTimestamp = 11000, .receivedFrames = 36,
+                             .decodedFrames = 36, .interpolatedFrames = 30,
+                             .hasDecoderOutputCount = true, .decoderOutputFrames = 29};
+        MLFinishVideoWindow(&secondWindow, 12150, firstWindow);
+        NSString *stalled = closedReport(secondWindow, 13650);
+        check([stalled containsString:@"ml.video.window.no_decode=0\n"] &&
+              [stalled containsString:@"ml.video.window.no_source_submit=2\n"] &&
+              [stalled containsString:@"ml.video.window.stall_ms=2150\n"] &&
+              [stalled containsString:@"ml.video.receive.fresh=yes"] &&
+              [stalled containsString:@"last closed window (fresh): consecutive no-decode=0 no-source-submit=2 stall=2150ms"],
+              "a source submission stall carries the closed streak and elapsed time");
+        check([stalled containsString:@"ml.video.window.vt_outputs=29\n"] &&
+              [stalled containsString:@"ml.video.window.interpolated=30\n"] &&
+              [stalled containsString:@"decode submissions=36 VT outputs=29 source submissions=0 interpolated submissions=30"],
+              "decoder outputs differ from accepted frames and interpolated submissions");
+        VideoStats noOutput = secondWindow;
+        noOutput.decoderOutputFrames = 0;
+        check([closedReport(noOutput, 12150) containsString:@"ml.video.window.vt_outputs=0\n"] &&
+              ![closedReport(firstWindow, 11000) containsString:@"ml.video.window.vt_outputs="] &&
+              [closedReport(firstWindow, 11000) containsString:@"VT outputs=unavailable"],
+              "unobservable decoder output is distinct from zero callbacks");
+        NSString *closedDetail = closedReport(secondWindow, 13651);
+        check([closedDetail containsString:@"last closed window (stale): consecutive no-decode=0 no-source-submit=2 stall=2150ms"] &&
+              [closedDetail containsString:@"ml.video.receive.fresh=no"] &&
+              [closedDetail containsString:@"ml.video.window.stall_ms=2150\n"] &&
+              ![closedDetail containsString:@"ml.video.receive.fps="] &&
+              ![closedDetail containsString:@"ml.video.receive.payload_kbps="] &&
+              [closedReport(secondWindow, 99999) containsString:@"ml.video.window.stall_ms=2150\n"],
+              "a stale window preserves its history without extending the stall");
+        VideoStats stalledDecode = {.measurementStartTimestamp = 12150, .receivedBytes = 9000};
+        MLFinishVideoWindow(&stalledDecode, 13300, secondWindow);
+        NSString *decode = closedReport(stalledDecode, 13300);
+        check([decode containsString:@"ml.video.window.no_decode=1\n"] &&
+              [decode containsString:@"ml.video.window.no_source_submit=0\n"] &&
+              [decode containsString:@"ml.video.window.stall_ms=1150\n"],
+              "a different stall starts its own duration even with payload bytes alone");
+        VideoStats restored = {.measurementStartTimestamp = 13300, .receivedFrames = 36,
+                               .decodedFrames = 36, .renderedFrames = 36};
+        MLFinishVideoWindow(&restored, 14300, stalledDecode);
+        NSString *recovered = closedReport(restored, 14300);
+        check([recovered containsString:@"ml.video.window.no_decode=0\n"] &&
+              [recovered containsString:@"ml.video.window.no_source_submit=0\n"] &&
+              [recovered containsString:@"ml.video.window.stall_ms=0\n"],
+              "a recovered complete window reports measured zeroes");
+        for (NSNumber *start in @[@0, @11001, @10999, @(UINT64_MAX)]) {
+            VideoStats broken = secondWindow;
+            broken.stallStartMs = start.unsignedLongLongValue;
+            NSString *detail = closedReport(broken, 12150);
+            check([detail containsString:@"ml.video.window.no_source_submit=2\n"] &&
+                  ![detail containsString:@"ml.video.window.stall_ms="] &&
+                  [detail containsString:@"stall=unavailable"],
+                  "invalid streak timing is not a measured zero or unsigned wraparound");
+        }
+        VideoStats shortWindow = firstWindow;
+        MLFinishVideoWindow(&shortWindow, 10999, (VideoStats){0});
+        check(![closedReport(shortWindow, 11000) containsString:@"ml.video.window."] &&
+              ![closedReport(secondWindow, 12149) containsString:@"last closed window"] &&
+              ![closedReport(secondWindow, 12149) containsString:@"ml.video.receive."],
+              "partial or future measurements cannot masquerade as a closed window");
 
         check([machineText rangeOfString:@"ml.switch.imeLocalComposition=unknown"]
                   .location != NSNotFound,
@@ -1246,14 +1353,8 @@ int main(void) {
               "from the report a declaration was bound to");
         // The write goes through the production entry point, not a hand-rolled `writeToFile:`,
         // so the atomic option and the error path are the ones a player can actually reach.
-        // The default destination keeps the case count independent of the environment: a check
-        // that only runs when someone remembered to set a variable is a check the floor number
-        // cannot see.
         NSString *dumpPath = NSProcessInfo.processInfo.environment[@"ML_CANONICAL_DUMP"];
-        if (dumpPath.length == 0) {
-            dumpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
-                @"ml-diagnostics-canonical-probe.txt"];
-        }
+        if (!dumpPath.isAbsolutePath) return 2;
         NSError *writeError = nil;
         BOOL wrote = [DiagnosticsReportBuilder writeReport:shippedReport
                                                      toURL:[NSURL fileURLWithPath:dumpPath]
@@ -1359,10 +1460,7 @@ int main(void) {
         // grades is the file a person saves rather than a string inside a process.
         NSString *acceptanceDump =
             NSProcessInfo.processInfo.environment[@"ML_ACCEPTANCE_DUMP"];
-        if (acceptanceDump.length == 0) {
-            acceptanceDump = [NSTemporaryDirectory() stringByAppendingPathComponent:
-                @"ml-diagnostics-acceptance-probe.txt"];
-        }
+        if (!acceptanceDump.isAbsolutePath) return 2;
         NSError *acceptanceError = nil;
         NSData *acceptanceBytes =
             [DiagnosticsReportBuilder canonicalReportBytesFromString:acceptanceReport];
@@ -1372,7 +1470,7 @@ int main(void) {
                   error:&acceptanceError];
         check(acceptanceWrote && acceptanceError == nil,
               "the acceptance-shaped report writes without saying why it did not happen");
-        check([NSData dataWithContentsOfFile:acceptanceDump].length == acceptanceBytes.length,
+        check([[NSData dataWithContentsOfFile:acceptanceDump] isEqualToData:acceptanceBytes],
               "the graded file holds the canonical bytes of the acceptance-shaped report");
         printf("ACCEPTANCE-SHA256 %s (%lu bytes)\n",
                sha256Hex(acceptanceBytes).UTF8String, (unsigned long)acceptanceBytes.length);
@@ -1462,8 +1560,8 @@ MUTATIONS = (
      '    NSString *state = @"shipped default";',
      '    NSString *state = @"as configured";'),
     ("video counters are printed for a build that never had a stream",
-     "    if (!state.hasVideoStats) {",
-     "    if (NO) {"),
+     '    if (!state.hasVideoStats) {\n        // A zero here would read as',
+     '    if (NO) {\n        // A zero here would read as'),
     ("a switch this build never wrote is reported as off",
      '                                             : @"unknown (no value written)"];',
      '                                             : ReportYesNo(NO)];'),
@@ -1472,8 +1570,8 @@ MUTATIONS = (
      '                                       value.length > 0 ? value : @"unknown (not recorded)"];',
      '    return [NSString stringWithFormat:@"%@: %@", label, value];'),
     ("the backoff counters are printed where no stream window exists to hold them",
-     "    if (!state.hasReconnectState) {",
-     "    if (NO) {"),
+     '    if (!state.hasReconnectState) {\n        [lines addObject:@"reconnect backoff: no stream window to read the attempt counter ',
+     '    if (NO) {\n        [lines addObject:@"reconnect backoff: no stream window to read the attempt counter '),
     ("any value a profile holds counts as a switch, so a hand-feel number reads as a toggle",
       "        if ([value isKindOfClass:[NSNumber class]]) {",
       "        if (value != nil) {"),
@@ -1494,6 +1592,12 @@ MUTATIONS = (
     ("a switch the app could not read degrades to a verdict in the machine block",
      "value ? (value.boolValue ? @\"on\" : @\"off\") : @\"unknown\"]];",
      "value ? (value.boolValue ? @\"on\" : @\"off\") : @\"off\"]];"),
+    ("the machine block mistakes window age for the duration of a stall",
+     '(unsigned long long)state.videoStallDurationMs]];\n            }\n            // Match the stream health',
+     '(unsigned long long)state.videoMeasurementAgeMs]];\n            }\n            // Match the stream health'),
+    ("the machine block loses the distinction between stalled decode and source submission",
+     '@"ml.video.window.no_source_submit=%u"',
+     '@"ml.video.window.no_decode=%u"'),
     ("a machine key grows a space, so the fact is no longer addressable",
      '@"ml.video.frames.received=%u"',
      '@"ml.video.frames received=%u"'),
@@ -1620,7 +1724,9 @@ def analyze(source, work, cc, sdk):
         "-I", ROOT,
          os.path.join(work, os.path.basename(SOURCE)),
          "-o", os.path.join(work, "analysis.plist")],
-        capture_output=True, text=True)
+        capture_output=True, text=True, env=probe_environment(work), timeout=90)
+    if ran.returncode != 0:
+        raise RuntimeError("analyzer failed to process the translation unit")
     # The analyzer exits 0 while reporting findings, so the text is the verdict.
     log = (ran.stdout + ran.stderr).strip()
     return [line for line in log.splitlines() if "warning:" in line or "error:" in line], log
@@ -1642,6 +1748,7 @@ def compile_and_run(source, work, cc, sdk, inventory_source=None, dump_path=None
                        (os.path.basename(INVENTORY_HEADER), read(INVENTORY_HEADER)),
                        (os.path.basename(INVENTORY_SOURCE),
                         read(INVENTORY_SOURCE) if inventory_source is None else inventory_source),
+                       ("ClosedVideoWindow.h", window_probe_header()),
                        ("driver.m", DRIVER)):
         with open(os.path.join(work, name), "w", encoding="utf-8") as handle:
             handle.write(text)
@@ -1657,18 +1764,16 @@ def compile_and_run(source, work, cc, sdk, inventory_source=None, dump_path=None
          os.path.join(work, os.path.basename(SOURCE)),
          os.path.join(work, os.path.basename(LEDGER_SOURCE)),
          os.path.join(work, os.path.basename(INVENTORY_SOURCE)), "-o", binary],
-        capture_output=True, text=True)
+        capture_output=True, text=True, env=probe_environment(work), timeout=90)
     if built.returncode != 0:
         return None, (built.stdout + built.stderr).strip()[-2000:]
     # Each run owns its dump file. The jobs go wide, and two of them writing one shared path
     # would have a checker read whichever report finished last rather than the one its own
     # build wrote -- a green gate describing a file that no longer exists.
-    env = dict(os.environ)
-    if dump_path is not None:
-        env["ML_CANONICAL_DUMP"] = dump_path
-    if acceptance_path is not None:
-        env["ML_ACCEPTANCE_DUMP"] = acceptance_path
-    ran = subprocess.run([binary], capture_output=True, text=True, env=env)
+    env = probe_environment(work)
+    env["ML_CANONICAL_DUMP"] = dump_path or os.path.join(work, "canonical.txt")
+    env["ML_ACCEPTANCE_DUMP"] = acceptance_path or os.path.join(work, "acceptance.txt")
+    ran = subprocess.run([binary], capture_output=True, text=True, env=env, timeout=45)
     return ran.returncode, (ran.stdout + ran.stderr).strip()
 
 
@@ -1688,7 +1793,9 @@ def acceptance_matrix(module, text):
         entry["note"] = ("harness statement: the report side of this row is what is under test, "
                          "not an observation of a host")
     try:
-        matrix = module.grade(text, declaration)
+        matrix = module.grade(text, declaration,
+                              expected_commit="a08fd2d3857f587709253271284cf874d61d1a51",
+                              expected_build="2051")
     except module.ReportError as error:
         return False, "the checker refused the acceptance-shaped report: %s" % error
     unexpected = [item for item in matrix["items"] if item["verdict"] != module.PASS]
@@ -1740,7 +1847,7 @@ def main():
     shipping = read(SOURCE)
     checker = acceptance_checker()
 
-    with tempfile.TemporaryDirectory() as work:
+    with scratch() as work:
         export_path = os.path.join(work, "export.txt")
         acceptance_path = os.path.join(work, "acceptance.txt")
         code, log = compile_and_run(shipping, work, cc, sdk, dump_path=export_path,
@@ -1802,8 +1909,12 @@ def main():
         # `ml.controllers.slot.*`, `ml.pointer.absolute` and `ml.reconnect.*`, and none of them
         # is read by `parse_machine` or `build_identity`. A rename of any one of them leaves this
         # file green and a real acceptance session reporting seven UNKNOWNs.
-        with open(acceptance_path, encoding="utf-8") as handle:
+        with open(acceptance_path, encoding="utf-8", newline="") as handle:
             acceptance_text = handle.read()
+        receipt = next((line.split() for line in log.splitlines()
+                        if line.startswith("ACCEPTANCE-SHA256 ")), [])
+        check(len(receipt) >= 2 and receipt[1] == checker.report_sha256(acceptance_text),
+              "the acceptance report is bound to the producer's exact bytes")
         rows_ok, rows_detail = acceptance_matrix(checker, acceptance_text)
         check(rows_ok,
               "every acceptance row is gradable from the bytes the app writes: %s" % rows_detail
@@ -1862,7 +1973,7 @@ def main():
     jobs = []
 
     def baseline_analyzer_job(source=shipping):
-        with tempfile.TemporaryDirectory() as work:
+        with scratch() as work:
             found, log = analyze(source, work, cc, sdk)
         return (not found,
                 "the static analyzer finds nothing in the shipping builder"
@@ -1872,27 +1983,29 @@ def main():
     jobs.append(baseline_analyzer_job)
 
     for label, old, new in ANALYZER_DEFECTS:
-        if old not in shipping:
+        if shipping.count(old) != 1:
             check(False, "the analyzer defect '%s' no longer matches the source" % label)
             continue
 
         def defect_job(source=shipping.replace(old, new, 1), label=label):
-            with tempfile.TemporaryDirectory() as work:
+            with scratch() as work:
                 found, log = analyze(source, work, cc, sdk)
-            return (bool(found),
-                    "the analyzer reports it when %s" % label
-                    if found else "NOT CAUGHT (%s): %s" % (label, log))
+            caught = (not any("error:" in line for line in found) and
+                      any("warning:" in line and "nonnull" in line.lower() for line in found))
+            return (caught, "the analyzer reports it when %s" % label
+                    if caught else "NOT CAUGHT (%s): expected a nonnull warning" % label)
         jobs.append(defect_job)
 
     for label, old, new in MUTATIONS:
-        if old not in shipping:
-            check(False, "the mutation '%s' no longer matches the source" % label)
+        if shipping.count(old) != 1:
+            check(False, "the builder mutation '%s' must match once" % label)
             continue
-
-        def mutation_job(source=shipping.replace(old, new, 1), label=label):
-            with tempfile.TemporaryDirectory() as work:
+        def mutation_job(source=shipping.replace(old, new, 1), label=label, anchor=old):
+            with scratch() as work:
                 code, log = compile_and_run(source, work, cc, sdk)
-            caught = code == 1 and "FAIL " in log
+            failure = ("FAIL a source submission stall carries the closed streak and elapsed time"
+                       if "ml.video.window." in anchor or "state.videoStallDurationMs" in anchor else "FAIL ")
+            caught = code == 1 and failure in log
             return (caught, "the run fails when %s" % label
                     if caught else "NOT CAUGHT (%s): %s" % (label, log))
         jobs.append(mutation_job)
@@ -1904,7 +2017,7 @@ def main():
             continue
 
         def inventory_job(mutated=inventory_source.replace(old, new, 1), label=label):
-            with tempfile.TemporaryDirectory() as work:
+            with scratch() as work:
                 code, log = compile_and_run(shipping, work, cc, sdk, mutated)
             caught = code == 1 and "FAIL " in log
             return (caught, "the run fails when %s" % label
@@ -1926,11 +2039,8 @@ def main():
             code, log, exported, _ = export_with(mutated, cc, sdk)
             if code is None:
                 return False, "the mutated builder did not compile (%s): %s" % (label, log[-400:])
-            if exported is None:
-                # A writer that produces no file is the loudest possible refusal, but it has to be
-                # said: without this the job would report "the checker accepted it" for a build
-                # that never wrote anything to check.
-                return True, "the checker stops accepting the export when %s (no file written)" % label
+            if code not in (0, 1) or not exported or "CANONICAL-SHA256 " not in log:
+                return False, "no usable export to grade after mutation: %s" % label
             accepted, detail = grade_text(checker, exported)
             return (not accepted,
                     "the checker stops accepting the export when %s (%s)" % (label, detail)
@@ -1949,8 +2059,8 @@ def main():
             code, log, _, shaped = export_with(mutated, cc, sdk)
             if code is None:
                 return False, "the mutated builder did not compile (%s): %s" % (label, log[-400:])
-            if shaped is None:
-                return True, "the checker loses the row when %s (no report written)" % label
+            if code not in (0, 1) or not shaped or "ACCEPTANCE-SHA256 " not in log:
+                return False, "no usable report to grade after key drift: %s" % label
             rows_ok, detail = acceptance_matrix(checker, shaped)
             return (not rows_ok,
                     "the checker loses a row when %s (%s)" % (label, detail)
@@ -2051,12 +2161,26 @@ def main():
           "VideoDecoderRenderer *renderer = connection.renderer;" in scope_block,
           "requested video and renderer observations belong to the same connection")
     renderer = read("Limelight/Stream/VideoDecoderRenderer.m")
-    check(renderer.count("self.completedVideoStats =") == 2 and
-          "self.completedVideoStats = (VideoStats){0};" in renderer and
-          "self.completedVideoStats = completedStats;" in renderer and
-          "VideoStats stats = renderer.completedVideoStats;" in scope_block and
-          "state.videoMeasurementAgeMs = nowMs - stats.lastUpdatedTimestamp;" in scope_block,
+    check(renderer.count("_completedVideoStats =") == 2 and
+          "_completedVideoStats = (VideoStats){0};" in renderer and
+          "if (currentWindow) self->_completedVideoStats = completedStats;" in renderer and
+          scope_block.count("VideoStats stats = renderer.completedVideoStats;") == 1 and
+          scope_block.count("MLMeasureClosedVideoWindow(") == 1 and
+          re.search(r"if \(stats\.lastUpdatedTimestamp == 0\) \{[^}]*stats = renderer\.videoStats;\s*"
+                    r"\} else \{\s*MLMeasureClosedVideoWindow\(state, stats, LiGetMillis\(\)\);", scope_block),
           "only the closed window feeds receive rates, and setup clears it for the next stream")
+    collector = window_probe_header()
+    check(re.search(r"progress = self->_submitProgress;[^{}]+?completedStats\.decoderOutputFrames = progress\.vtOutputs;\s*"
+                    r"self->_submitProgress = \(MLSubmitProgress\)\{0\};", renderer) and
+          "completedStats.hasDecoderOutputCount = rendererMode == MLActiveVideoRendererModeEnhanced ||" in renderer and
+          "state.decoderOutputFrames = stats.decoderOutputFrames;" in collector and
+          "state.interpolatedSubmissions = stats.interpolatedFrames;" in collector,
+          "the renderer closes decoder output and interpolation counters before resetting the window")
+    check("state.videoMeasurementAgeMs = nowMs - stats.lastUpdatedTimestamp;" in collector and
+          "state.videoNoDecodeWindows = stats.noDecodeWindows;" in collector and
+          "state.videoNoSourceSubmitWindows = stats.noSourceSubmitWindows;" in collector and
+          "state.videoStallDurationMs = MLVideoWindowStallMs(stats);" in collector,
+          "both streaks and duration use one closed snapshot, independent of the timer")
     inventory_builds = read(HID_INVENTORY)
     check("[inventory noteSessionStartedWithDriverName:" in inventory_builds and
           "MLControllerDriverNameForIndex(self.controllerDriver)" in inventory_builds and

@@ -85,7 +85,7 @@ static NSString *stringOrNone(NSString *_Nullable value) {
         // The human path just exported a report; record it so an Agent that
         // tails the event stream sees the same moment without UI access.
         [AIEventEmitter emit:@"diagnostics_report"
-                        data:@{@"bytes": @(report.length),
+                        data:@{@"bytes": @([report lengthOfBytesUsingEncoding:NSUTF8StringEncoding]),
                                @"source": @"pasteboard"}];
     }
     return ok;
