@@ -278,6 +278,7 @@ native-dependency-scanning:
       - gl-sbom-sbom-scanner.cdx.json
     reports:
       dependency_scanning: gl-dependency-scanning-report.json
+      cyclonedx: gl-sbom-sbom-scanner.cdx.json
     expire_in: 1 week
   rules: *pipeline_rules
 
@@ -638,5 +639,3 @@ publish-github:
 #         --wait
 #     - xcrun stapler staple "$DERIVED_DATA_PATH/Build/Products/$CONFIGURATION/MoonlightEnhanced.app"
 #     - xcrun stapler staple build/*.dmg
-
-# probe: pipeline creation sanity after revert (no functional change)
