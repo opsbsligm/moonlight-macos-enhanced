@@ -216,7 +216,13 @@ def wiring(policy_text, renderer_text, swift_text):
     # The grid the hold stands on must not flip on a boundary wobble: the field session
     # measured a production sitting on the 45/36 FPS boundary, and the one-second windows
     # swung the EMA across it every other window, which the panel read as a second beat.
-    if "candidateError + 4.0 < currentError" not in renderer_text:
+    # The dead zone scales with the grid's implied rate (currentImplied / 3.0), not a fixed
+    # frame count: a fixed band held one boundary but let a 35 FPS source with a 15-25 FPS
+    # interpolation swing drag production across a 60 FPS grid's whole error band and flip
+    # the hold 98 times in one session. The named constant keeps the wiring check honest.
+    if "const double deadZone = currentImplied / 3.0;" not in renderer_text:
+        gaps.append("the snap grid dead zone is not scaled to the grid's implied rate")
+    if "candidateError + deadZone < currentError" not in renderer_text:
         gaps.append("the snap grid can flip on a boundary wobble (no dead zone)")
     drawable_policy = re.search(
         r"- \(NSUInteger\)desiredEnhancedDrawableDepth\s*\{(.*?)\n\}", renderer_text, re.S)
