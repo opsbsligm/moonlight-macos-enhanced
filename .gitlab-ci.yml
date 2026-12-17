@@ -279,6 +279,7 @@ native-dependency-scanning:
     reports:
       dependency_scanning: gl-dependency-scanning-report.json
       cyclonedx: gl-sbom-sbom-scanner.cdx.json
+    artifact_format: gzip
     expire_in: 1 week
   rules: *pipeline_rules
 
