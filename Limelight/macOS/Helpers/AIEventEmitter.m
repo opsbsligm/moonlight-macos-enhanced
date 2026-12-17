@@ -226,10 +226,11 @@ static NSData *AIEventReadError(int code, NSError **error) {
     // a newline to the exact byte snapshot returned to the caller.
     const uint8_t *start = bytes.bytes;
     NSUInteger records = 0;
+    BOOL framingFailed = NO;
     size_t remaining = bytes.length;
     while (remaining > 0) {
         const uint8_t *end = memchr(start, '\n', remaining);
-        if (!end) return AIEventReadError(EBADMSG, error);
+        if (!end) { framingFailed = YES; break; }
         size_t length = (size_t)(end - start);
         @autoreleasepool {
             NSData *row = [NSData dataWithBytes:start length:length];
@@ -237,13 +238,19 @@ static NSData *AIEventReadError(int code, NSError **error) {
                 memchr(start, '\0', length) ||
                 ![[NSJSONSerialization JSONObjectWithData:row options:0 error:NULL]
                   isKindOfClass:NSDictionary.class]) {
-                return AIEventReadError(EBADMSG, error);
+                framingFailed = YES;
+                break;
             }
         }
         records++;
         start = end + 1;
         remaining -= length + 1;
     }
+    // A rejected frame must leave the loop before the snapshot is returned: an
+    // early return from inside the per-row autorelease pool raced the ARC
+    // write-back of `error` and retained a dangling pointer. One exit keeps the
+    // error out-param and the byte snapshot alive together.
+    if (framingFailed) return AIEventReadError(EBADMSG, error);
     *count = records;
     return bytes;
 }
