@@ -5170,7 +5170,16 @@ static void MLRetireDecoder(VTDecompressionSessionRef session CF_CONSUMED)
             const double candidateImplied = _lastDisplayRefreshRate / (double)candidate;
             const double currentError = productionFps > currentImplied ? productionFps - currentImplied : currentImplied - productionFps;
             const double candidateError = productionFps > candidateImplied ? productionFps - candidateImplied : candidateImplied - productionFps;
-            refreshesPerFrame = (candidateError + 4.0 < currentError) ? candidate : refreshesPerFrame;
+            // The dead zone scales with the grid's own implied rate, not a fixed number of
+            // frames. A fixed 4 FPS held the 45/36 boundary but let the 60/36 boundary wobble:
+            // a 35 FPS source whose interpolation success swings 15-25 FPS drags production
+            // across the 60 FPS grid's whole 30 FPS error band, and the hold flipped 98 times
+            // in one session -- the beat the player reads as jitter. One third of the implied
+            // rate keeps a wobble inside the standing grid (30 FPS grid: 10 FPS band) while a
+            // real move to a neighbouring grid still wins, because a neighbour differs by a
+            // whole implied-rate step, far more than the band.
+            const double deadZone = currentImplied / 3.0;
+            refreshesPerFrame = (candidateError + deadZone < currentError) ? candidate : refreshesPerFrame;
         }
         if (!_cadenceSnapLogged) {
             Log(LOG_W, @"[video] Presentation cadence snapped: agreement %d FPS, measured source %.1f FPS, measured interpolation %.1f FPS, output production %.0f FPS, holding %lld refresh(es) on %.2f Hz",
