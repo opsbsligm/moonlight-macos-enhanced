@@ -639,3 +639,5 @@ publish-github:
 #         --wait
 #     - xcrun stapler staple "$DERIVED_DATA_PATH/Build/Products/$CONFIGURATION/MoonlightEnhanced.app"
 #     - xcrun stapler staple build/*.dmg
+
+# probe: pipeline creation sanity after revert (no functional change)
