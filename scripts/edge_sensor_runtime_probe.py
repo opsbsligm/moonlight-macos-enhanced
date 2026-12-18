@@ -328,6 +328,12 @@ int main(void) { @autoreleasepool {
     nativeTab.activationHandler = ^(NSEvent *event) { activations++; };
     CHECK([nativeTab hitTest:NSMakePoint(180, 76)] == nativeTab, "native clipped handle takes the visible click");
     CHECK([nativeTab hitTest:NSMakePoint(170, 76)] == nil, "native clipped handle has no hit area to its side");
+    CHECK(nativeTab.iconView.hidden, "idle grip leaves the controls symbol off the picture");
+    nativeTab.armedAppearance = YES;
+    [nativeTab layoutSubtreeIfNeeded];
+    CHECK(!nativeTab.iconView.hidden && !NSIsEmptyRect(nativeTab.iconView.frame), "arming reveals the controls symbol");
+    nativeTab.armedAppearance = NO;
+    CHECK(nativeTab.iconView.hidden, "disarming returns to the quiet grip");
     [nativeTab mouseUp:insideRelease];
     CHECK(activations == 0, "native orphan release opens nothing");
     [nativeTab mouseDown:insidePress];
@@ -362,6 +368,8 @@ int main(void) { @autoreleasepool {
     CHECK(activations == 2 && dragStates.count == 0, "moving out of a compact tab cancels without a drag");
     [nativeTab mouseDown:insidePress];
     nativeTab.compactAppearance = NO;
+    [nativeTab layoutSubtreeIfNeeded];
+    CHECK(!nativeTab.iconView.hidden && !NSIsEmptyRect(nativeTab.iconView.frame), "expanding from idle restores the controls symbol");
     [nativeTab mouseUp:insideRelease];
     CHECK(activations == 2, "a tab that expanded during a press cannot open the next menu on release");
     [nativeTab mouseDown:insidePress];

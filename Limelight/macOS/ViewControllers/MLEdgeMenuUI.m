@@ -11,36 +11,17 @@
     BOOL _dragStarted;
     BOOL _pressActive;
     NSTrackingArea *_trackingArea;
-    CALayer *_plateShadowLayer;
-    CALayer *_plateLayer;
-    CALayer *_plateInnerLayer;
-    CAGradientLayer *_plateGradientLayer;
+    CALayer *_gripLayer;
 }
 
 - (instancetype)initWithFrame:(NSRect)frameRect {
     self = [super initWithFrame:frameRect];
     if (self) {
         self.wantsLayer = YES;
-        self.layer.masksToBounds = NO;
-        self.layer.cornerRadius = 28.0;
-
-        _plateShadowLayer = [CALayer layer];
-        [self.layer addSublayer:_plateShadowLayer];
-
-        _plateLayer = [CALayer layer];
-        [_plateShadowLayer addSublayer:_plateLayer];
-
-        _plateInnerLayer = [CALayer layer];
-        [_plateLayer addSublayer:_plateInnerLayer];
-
-        _plateGradientLayer = [CAGradientLayer layer];
-        _plateGradientLayer.startPoint = CGPointMake(0.5, 1.0);
-        _plateGradientLayer.endPoint = CGPointMake(0.5, 0.0);
-        _plateGradientLayer.colors = @[
-            (id)[NSColor colorWithWhite:1.0 alpha:0.16].CGColor,
-            (id)[NSColor colorWithWhite:1.0 alpha:0.0].CGColor,
-        ];
-        [_plateLayer addSublayer:_plateGradientLayer];
+        _gripLayer = [CALayer layer];
+        _gripLayer.shadowColor = NSColor.blackColor.CGColor;
+        _gripLayer.shadowOffset = CGSizeZero;
+        [self.layer addSublayer:_gripLayer];
 
         _iconView = [[NSImageView alloc] initWithFrame:NSZeroRect];
         _iconView.imageScaling = NSImageScaleProportionallyUpOrDown;
@@ -117,74 +98,54 @@
 - (void)layout {
     [super layout];
 
-    CGFloat cornerRadius = MIN(self.bounds.size.width, self.bounds.size.height) * 0.33;
-    self.layer.cornerRadius = cornerRadius;
-    CGPathRef shadowPath = CGPathCreateWithRoundedRect(NSRectToCGRect(self.bounds), cornerRadius, cornerRadius, NULL);
-    self.layer.shadowPath = shadowPath;
-    CGPathRelease(shadowPath);
-    CGFloat plateSize = MIN(self.bounds.size.width, self.bounds.size.height) * 0.58;
-    NSRect plateFrame = NSMakeRect((NSWidth(self.bounds) - plateSize) / 2.0,
-                                   (NSHeight(self.bounds) - plateSize) / 2.0,
-                                   plateSize,
-                                   plateSize);
-    _plateShadowLayer.frame = NSInsetRect(plateFrame, -6.0, -6.0);
-    _plateLayer.frame = NSInsetRect(_plateShadowLayer.bounds, 6.0, 6.0);
-    _plateLayer.cornerRadius = plateSize * 0.30;
-    _plateInnerLayer.frame = CGRectInset(_plateLayer.bounds, 4.0, 4.0);
-    _plateInnerLayer.cornerRadius = MAX(8.0, _plateLayer.cornerRadius - 4.0);
-    _plateGradientLayer.frame = _plateLayer.bounds;
-    _plateGradientLayer.cornerRadius = _plateLayer.cornerRadius;
-
-    CGFloat iconSize = plateSize * 0.42;
-    if (!self.compactAppearance) {
-        _plateInnerLayer.hidden = NO;
-        _iconView.hidden = NO;
-        _iconView.frame = NSMakeRect(NSMinX(plateFrame) + (plateSize - iconSize) / 2.0,
-                                     NSMinY(plateFrame) + (plateSize - iconSize) / 2.0,
-                                     iconSize,
-                                     iconSize);
-        return;
-    }
-    BOOL armed = self.armedAppearance;
     BOOL verticalDock = self.dockEdge == MLFreeMouseExitEdgeLeft || self.dockEdge == MLFreeMouseExitEdgeRight;
-    CGFloat depth = verticalDock ? NSWidth(self.bounds) : NSHeight(self.bounds);
-    CGFloat outerGap = MIN(MLEdgeMenuHandleOuterGap, depth);
-    CGFloat thickness = MAX(0.0, depth - outerGap - MLEdgeMenuHandleHitSlop);
-    plateFrame = self.bounds;
-    switch (self.dockEdge) {
-        case MLFreeMouseExitEdgeLeft:
-            plateFrame.origin.x += outerGap;
-            plateFrame.size.width = thickness;
-            break;
-        case MLFreeMouseExitEdgeRight:
-            plateFrame.origin.x += depth - outerGap - thickness;
-            plateFrame.size.width = thickness;
-            break;
-        case MLFreeMouseExitEdgeTop:
-            plateFrame.origin.y += outerGap;
-            plateFrame.size.height = thickness;
-            break;
-        case MLFreeMouseExitEdgeBottom:
-            plateFrame.origin.y += depth - outerGap - thickness;
-            plateFrame.size.height = thickness;
-            break;
-        default:
-            break;
+    NSRect plateFrame = self.bounds;
+    if (self.compactAppearance) {
+        CGFloat depth = verticalDock ? NSWidth(self.bounds) : NSHeight(self.bounds);
+        CGFloat outerGap = MIN(MLEdgeMenuHandleOuterGap, depth);
+        CGFloat thickness = MAX(0.0, depth - outerGap - MLEdgeMenuHandleHitSlop);
+        switch (self.dockEdge) {
+            case MLFreeMouseExitEdgeLeft:
+                plateFrame.origin.x += outerGap;
+                plateFrame.size.width = thickness;
+                break;
+            case MLFreeMouseExitEdgeRight:
+                plateFrame.origin.x += depth - outerGap - thickness;
+                plateFrame.size.width = thickness;
+                break;
+            case MLFreeMouseExitEdgeTop:
+                plateFrame.origin.y += outerGap;
+                plateFrame.size.height = thickness;
+                break;
+            case MLFreeMouseExitEdgeBottom:
+                plateFrame.origin.y += depth - outerGap - thickness;
+                plateFrame.size.height = thickness;
+                break;
+            default:
+                break;
+        }
     }
-    _plateShadowLayer.frame = NSInsetRect(plateFrame, -6.0, -6.0);
-    _plateLayer.frame = NSInsetRect(_plateShadowLayer.bounds, 6.0, 6.0);
-    _plateLayer.cornerRadius = thickness / 2.0;
-    _plateInnerLayer.frame = CGRectInset(_plateLayer.bounds, 3.0, 3.0);
-    _plateInnerLayer.cornerRadius = MAX(6.0, thickness / 2.0 - 3.0);
-    _plateInnerLayer.hidden = !armed;
-    _iconView.hidden = !armed;
-    _plateGradientLayer.frame = _plateLayer.bounds;
-    _plateGradientLayer.cornerRadius = _plateLayer.cornerRadius;
-    CGFloat tabIcon = MAX(12.0, thickness - 8.0);
-    _iconView.frame = NSMakeRect(NSMinX(plateFrame) + (NSWidth(plateFrame) - tabIcon) / 2.0,
-                                 NSMinY(plateFrame) + (NSHeight(plateFrame) - tabIcon) / 2.0,
-                                 tabIcon,
-                                 tabIcon);
+
+    CGFloat span = MIN(NSWidth(plateFrame), NSHeight(plateFrame));
+    CGFloat diameter = MIN(span, 32.0);
+    NSSize gripSize = NSMakeSize(diameter, diameter);
+    if (self.compactAppearance && !self.armedAppearance) {
+        CGFloat stroke = MIN(span, MAX(2.0, round(3.0 * span / MLEdgeMenuHandleIdleThickness)));
+        gripSize.width = MIN(NSWidth(plateFrame), verticalDock ? stroke : 28.0);
+        gripSize.height = MIN(NSHeight(plateFrame), verticalDock ? 28.0 : stroke);
+    }
+    NSRect gripFrame = NSMakeRect(NSMidX(plateFrame) - gripSize.width / 2.0,
+                                  NSMidY(plateFrame) - gripSize.height / 2.0,
+                                  gripSize.width, gripSize.height);
+    gripFrame = [self backingAlignedRect:gripFrame options:NSAlignAllEdgesNearest];
+    CGFloat iconSize = MIN(diameter, 16.0);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _gripLayer.frame = gripFrame;
+    _gripLayer.cornerRadius = MIN(NSWidth(gripFrame), NSHeight(gripFrame)) / 2.0;
+    _iconView.frame = NSMakeRect(NSMidX(plateFrame) - iconSize / 2.0, NSMidY(plateFrame) - iconSize / 2.0,
+                                 iconSize, iconSize);
+    [CATransaction commit];
 }
 
 - (void)updateTrackingAreas {
@@ -214,61 +175,19 @@
 }
 
 - (void)updateVisualStyle {
-    BOOL active = self.activeAppearance;
-    // Arming is the tab's own reply to a pointer that stopped at the edge, so it is
-    // drawn in the accent colour and nothing else changes: no panel, no pointer.
     BOOL armed = self.armedAppearance && self.compactAppearance;
-
-    BOOL isDark = [[self.effectiveAppearance.name lowercaseString] hasSuffix:@"dark"];
-
-    self.layer.borderWidth = 0.0;
-    self.layer.borderColor = NSColor.clearColor.CGColor;
-    self.layer.shadowColor = [NSColor colorWithRed:0.0 green:0.0 blue:0.0 alpha:0.44].CGColor;
-    self.layer.shadowOpacity = 0.0f;
-    self.layer.shadowRadius = 0.0f;
-    self.layer.shadowOffset = CGSizeZero;
-
-    // A frosted-glass plate: a translucent body with a soft top sheen, a fine rim,
-    // and a diffuse shadow, so the tab reads as a piece of glass over the video
-    // instead of a flat sticker. Colours still adapt to Light/Dark so the handle
-    // is never invisible on either appearance.
-    _plateShadowLayer.shadowColor = [NSColor colorWithWhite:0.0 alpha:isDark ? 0.50 : 0.30].CGColor;
-    _plateShadowLayer.shadowOpacity = (active || armed) ? 0.38f : 0.26f;
-    _plateShadowLayer.shadowRadius = (active || armed) ? 18.0f : 13.0f;
-    _plateShadowLayer.shadowOffset = CGSizeMake(0.0, 2.0);
-
-    // Translucent body: light glass in Light mode, smoked glass in Dark mode.
-    _plateLayer.backgroundColor = (isDark
-        ? [NSColor colorWithWhite:0.10 alpha:0.62].CGColor
-        : [NSColor colorWithWhite:1.0 alpha:0.66].CGColor);
-    _plateLayer.borderWidth = armed ? 1.5 : 1.0;
-    _plateLayer.borderColor = armed
-        ? [NSColor.selectedContentBackgroundColor colorWithAlphaComponent:isDark ? 0.85 : 0.90].CGColor
-        : (isDark
-            ? [NSColor colorWithWhite:1.0 alpha:0.14].CGColor
-            : [NSColor colorWithWhite:1.0 alpha:0.70].CGColor);
-
-    // Top sheen gradient lives in _plateGradientLayer; keep its colours keyed to
-    // the appearance so the highlight never reads as a grey band on Dark.
-    _plateGradientLayer.colors = @[
-        (id)[NSColor colorWithWhite:1.0 alpha:isDark ? 0.10 : 0.22].CGColor,
-        (id)[NSColor colorWithWhite:1.0 alpha:0.0].CGColor,
-    ];
-
-    // Inner fill is only used when armed (the accent wash); idle shows the body.
-    _plateInnerLayer.backgroundColor = (armed
-        ? (isDark
-            ? [NSColor.selectedContentBackgroundColor colorWithAlphaComponent:0.26].CGColor
-            : [NSColor colorWithRed:0.35 green:0.62 blue:0.98 alpha:0.24].CGColor)
-        : NSColor.clearColor.CGColor);
-    _plateInnerLayer.borderWidth = armed ? 1.0 : 0.0;
-    _plateInnerLayer.borderColor = (isDark
-        ? [NSColor.selectedContentBackgroundColor colorWithAlphaComponent:0.55].CGColor
-        : [NSColor.selectedContentBackgroundColor colorWithAlphaComponent:0.45].CGColor);
-
-    _iconView.contentTintColor = (isDark
-        ? [NSColor colorWithWhite:0.97 alpha:0.96]
-        : [NSColor colorWithWhite:0.18 alpha:0.96]);
+    BOOL idle = self.compactAppearance && !armed;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _gripLayer.backgroundColor = idle ? [NSColor colorWithWhite:1.0 alpha:0.92].CGColor
+                                      : [NSColor.windowBackgroundColor colorWithAlphaComponent:0.96].CGColor;
+    _gripLayer.borderColor = [NSColor colorWithWhite:0.0 alpha:0.35].CGColor;
+    _gripLayer.borderWidth = idle ? 0.5 : 0.0;
+    _gripLayer.shadowOpacity = idle ? 0.52f : (self.activeAppearance ? 0.28f : 0.18f);
+    _gripLayer.shadowRadius = idle ? 1.5 : 3.0;
+    _iconView.hidden = idle;
+    _iconView.contentTintColor = armed ? NSColor.controlAccentColor : NSColor.labelColor;
+    [CATransaction commit];
 }
 
 - (void)setHidden:(BOOL)hidden {
