@@ -15,7 +15,7 @@
 | 5 | 客户端侧存在承载主机应答的结构入口 | 同文件 `:648` `LiInitializeServerInformation(PSERVER_INFORMATION)` |
 | 6 | 主流开源主机有虚拟 HID 输入实现 | `api.github.com/repos/LizardByte/Sunshine/contents/src/platform` → 含 `virtualhid_input.cpp` / `virtualhid_input.h` |
 | 7 | 该主机的 `/serverinfo` 应答就在一处拼装，加字段有明确落点 | `raw.githubusercontent.com/LizardByte/Sunshine/master/src/nvhttp.cpp` → `:1214 serverinfo(...)`，`:1272 tree.put("root.PairStatus", ...)`，`:1273 tree.put("root.currentgame", ...)`；路由注册在 `:1699` 与 `:1718` |
-| 8 | 该主机仓库里没有任何 USB 重定向议题 | `api.github.com/search/issues?q=repo:LizardByte/Sunshine+USB+redirection` → `total_count: 0` |
+| 8 | 该主机仓库里没有任何 USB 重定向议题（2026-10-12 取证时） | `api.github.com/search/issues?q=repo:LizardByte/Sunshine+USB+redirection` → `total_count: 0`；2026-12-18 复查时该查询已含本提案自身开出的 PR（见第 9 节） |
 | 9 | 本 fork 的能力读取只认显式"是" | `Limelight/Stream/DeviceRedirectionPolicy.m:310-319`，tag 名在 `:43`（`usbRedirection`） |
 
 结论：主机侧的"输入虚拟设备"与"应答拼装点"都存在（#6、#7），协议层的设备通道不存在（#1、#2），并且已经有一条同形态的载荷通道可以照抄（#3）。所以 Stage 2 缺的不是客户端能力，而是一次跨仓库协商。
@@ -76,3 +76,9 @@
 ## 8. 本提案不覆盖的部分
 
 Stage 3（DriverKit 直通、DEXT 安装/卸载生命周期、Developer ID 与公证、崩溃与热插拔回退）不在本文范围内，前置条件见 `docs/usb-redirection-design.md` §6。主机侧驱动与总线实现细节、跨平台差异、以及任何未经 §1 取证的竞品能力，都不作为本文依据。
+
+## 9. 提案投递记录（2026-12-18）
+
+第 5 节的最小实现路径已按契约原文投递为上游 PR：**LizardByte/Sunshine（现 canonical 为 SunshineStream/Sunshine）[#6316](https://github.com/SunshineStream/Sunshine/pull/6316)**，分支 `feat/usb-redirection-capability`，单提交 `abea95a`，diff 仅 `src/nvhttp.cpp` +4 行——在 `serverinfo()` 的 `root.PairStatus` 紧邻处写 `tree.put("root.usbRedirection", 0)`，附三行注释说明「1 只在虚拟设备子系统真正可用时写出；0 或省略对客户端等价」。落点行号以投递时 master 为准（`nvhttp.cpp:1313` 一线，与 §1 #7 记录的 `:1272` 为同一代码块，上游已移动）。
+
+写 `0` 的理由：对现存客户端是**行为零变化**（缺字段与 `0` 在客户端读法下同为否，§3），同时给能力位一个有文档的落点；主机虚拟设备子系统落地时此行改 `1` 即完成宣告，客户端无需任何改动。状态：OPEN、MERGEABLE、等上游评审；本仓库侧不依赖它合并——§6 的「不接线」判据（对端未实现）在 PR 合并前依旧成立，合并后 §7 双端矩阵的「新主机 × 旧客户端」一格即有真实对端可验。
