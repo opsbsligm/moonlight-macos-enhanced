@@ -14,6 +14,7 @@
     CALayer *_plateShadowLayer;
     CALayer *_plateLayer;
     CALayer *_plateInnerLayer;
+    CAGradientLayer *_plateGradientLayer;
 }
 
 - (instancetype)initWithFrame:(NSRect)frameRect {
@@ -31,6 +32,15 @@
 
         _plateInnerLayer = [CALayer layer];
         [_plateLayer addSublayer:_plateInnerLayer];
+
+        _plateGradientLayer = [CAGradientLayer layer];
+        _plateGradientLayer.startPoint = CGPointMake(0.5, 1.0);
+        _plateGradientLayer.endPoint = CGPointMake(0.5, 0.0);
+        _plateGradientLayer.colors = @[
+            (id)[NSColor colorWithWhite:1.0 alpha:0.16].CGColor,
+            (id)[NSColor colorWithWhite:1.0 alpha:0.0].CGColor,
+        ];
+        [_plateLayer addSublayer:_plateGradientLayer];
 
         _iconView = [[NSImageView alloc] initWithFrame:NSZeroRect];
         _iconView.imageScaling = NSImageScaleProportionallyUpOrDown;
@@ -122,6 +132,8 @@
     _plateLayer.cornerRadius = plateSize * 0.30;
     _plateInnerLayer.frame = CGRectInset(_plateLayer.bounds, 4.0, 4.0);
     _plateInnerLayer.cornerRadius = MAX(8.0, _plateLayer.cornerRadius - 4.0);
+    _plateGradientLayer.frame = _plateLayer.bounds;
+    _plateGradientLayer.cornerRadius = _plateLayer.cornerRadius;
 
     CGFloat iconSize = plateSize * 0.42;
     if (!self.compactAppearance) {
@@ -166,6 +178,8 @@
     _plateInnerLayer.cornerRadius = MAX(6.0, thickness / 2.0 - 3.0);
     _plateInnerLayer.hidden = !armed;
     _iconView.hidden = !armed;
+    _plateGradientLayer.frame = _plateLayer.bounds;
+    _plateGradientLayer.cornerRadius = _plateLayer.cornerRadius;
     CGFloat tabIcon = MAX(12.0, thickness - 8.0);
     _iconView.frame = NSMakeRect(NSMinX(plateFrame) + (NSWidth(plateFrame) - tabIcon) / 2.0,
                                  NSMinY(plateFrame) + (NSHeight(plateFrame) - tabIcon) / 2.0,
@@ -205,12 +219,6 @@
     // drawn in the accent colour and nothing else changes: no panel, no pointer.
     BOOL armed = self.armedAppearance && self.compactAppearance;
 
-    // Use system colours that adapt to Light and Dark appearances, so the handle
-    // never reads as paper glued over the video or as a dead pixel on OLED panels.
-    // The old fixed RGB values looked fine on Light and invisible on Dark (or vice
-    // versa), and a handle a player cannot see is a handle they cannot press.
-        // Determine if the system is in Dark Mode using the appearance name comparison.
-    // The name is a constant string; comparing with isEqual: avoids SDK availability issues.
     BOOL isDark = [[self.effectiveAppearance.name lowercaseString] hasSuffix:@"dark"];
 
     self.layer.borderWidth = 0.0;
@@ -220,36 +228,47 @@
     self.layer.shadowRadius = 0.0f;
     self.layer.shadowOffset = CGSizeZero;
 
-    _plateShadowLayer.shadowColor = [NSColor colorWithWhite:0.0 alpha:isDark ? 0.40 : 0.26].CGColor;
-    _plateShadowLayer.shadowOpacity = (active || armed) ? 0.32f : 0.20f;
-    _plateShadowLayer.shadowRadius = (active || armed) ? 16.0f : 12.0f;
-    _plateShadowLayer.shadowOffset = CGSizeMake(0.0, 3.0);
+    // A frosted-glass plate: a translucent body with a soft top sheen, a fine rim,
+    // and a diffuse shadow, so the tab reads as a piece of glass over the video
+    // instead of a flat sticker. Colours still adapt to Light/Dark so the handle
+    // is never invisible on either appearance.
+    _plateShadowLayer.shadowColor = [NSColor colorWithWhite:0.0 alpha:isDark ? 0.50 : 0.30].CGColor;
+    _plateShadowLayer.shadowOpacity = (active || armed) ? 0.38f : 0.26f;
+    _plateShadowLayer.shadowRadius = (active || armed) ? 18.0f : 13.0f;
+    _plateShadowLayer.shadowOffset = CGSizeMake(0.0, 2.0);
 
+    // Translucent body: light glass in Light mode, smoked glass in Dark mode.
     _plateLayer.backgroundColor = (isDark
-        ? [NSColor colorWithRed:0.18 green:0.19 blue:0.21 alpha:0.96].CGColor
-        : [NSColor colorWithRed:0.96 green:0.97 blue:0.99 alpha:0.98].CGColor);
-    _plateLayer.borderWidth = armed ? 2.0 : 1.0;
+        ? [NSColor colorWithWhite:0.10 alpha:0.62].CGColor
+        : [NSColor colorWithWhite:1.0 alpha:0.66].CGColor);
+    _plateLayer.borderWidth = armed ? 1.5 : 1.0;
     _plateLayer.borderColor = armed
-        ? [NSColor.selectedContentBackgroundColor colorWithAlphaComponent:isDark ? 0.90 : 0.95].CGColor
+        ? [NSColor.selectedContentBackgroundColor colorWithAlphaComponent:isDark ? 0.85 : 0.90].CGColor
         : (isDark
-            ? [NSColor colorWithWhite:0.08 alpha:0.50].CGColor
-            : [NSColor colorWithWhite:1.0 alpha:0.78].CGColor);
+            ? [NSColor colorWithWhite:1.0 alpha:0.14].CGColor
+            : [NSColor colorWithWhite:1.0 alpha:0.70].CGColor);
 
+    // Top sheen gradient lives in _plateGradientLayer; keep its colours keyed to
+    // the appearance so the highlight never reads as a grey band on Dark.
+    _plateGradientLayer.colors = @[
+        (id)[NSColor colorWithWhite:1.0 alpha:isDark ? 0.10 : 0.22].CGColor,
+        (id)[NSColor colorWithWhite:1.0 alpha:0.0].CGColor,
+    ];
+
+    // Inner fill is only used when armed (the accent wash); idle shows the body.
     _plateInnerLayer.backgroundColor = (armed
         ? (isDark
-            ? [NSColor.selectedContentBackgroundColor colorWithAlphaComponent:0.30].CGColor
-            : [NSColor colorWithRed:0.80 green:0.90 blue:1.0 alpha:0.95].CGColor)
-        : (isDark
-            ? [NSColor colorWithRed:0.12 green:0.13 blue:0.15 alpha:0.90].CGColor
-            : [NSColor colorWithRed:0.89 green:0.91 blue:0.95 alpha:0.92].CGColor));
-    _plateInnerLayer.borderWidth = 1.0;
+            ? [NSColor.selectedContentBackgroundColor colorWithAlphaComponent:0.26].CGColor
+            : [NSColor colorWithRed:0.35 green:0.62 blue:0.98 alpha:0.24].CGColor)
+        : NSColor.clearColor.CGColor);
+    _plateInnerLayer.borderWidth = armed ? 1.0 : 0.0;
     _plateInnerLayer.borderColor = (isDark
-        ? [NSColor colorWithWhite:0.00 alpha:0.55].CGColor
-        : [NSColor colorWithWhite:0.72 alpha:0.42].CGColor);
+        ? [NSColor.selectedContentBackgroundColor colorWithAlphaComponent:0.55].CGColor
+        : [NSColor.selectedContentBackgroundColor colorWithAlphaComponent:0.45].CGColor);
 
     _iconView.contentTintColor = (isDark
-        ? [NSColor colorWithRed:0.85 green:0.86 blue:0.88 alpha:0.98]
-        : [NSColor colorWithRed:0.12 green:0.15 blue:0.20 alpha:0.98]);
+        ? [NSColor colorWithWhite:0.97 alpha:0.96]
+        : [NSColor colorWithWhite:0.18 alpha:0.96]);
 }
 
 - (void)setHidden:(BOOL)hidden {
