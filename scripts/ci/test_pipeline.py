@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise CI failure propagation and mirroring with disposable Git repos."""
 
+import hashlib
 import json
 import os
 import plistlib
@@ -419,6 +420,79 @@ class PipelineTests(Sandbox):
             audits = [step["run"] for step in jobs[job]["steps"] if "scripts/dmg-audit.py" in step.get("run", "")]
             self.assertEqual(len(audits), 1)
             self.assertIn('--commit "$GITHUB_SHA"', audits[0])
+
+    def test_release_toolchain_and_packaging(self):
+        jobs = yaml.safe_load((ROOT / ".github/workflows/build.yml").read_text())["jobs"]
+        matrix = jobs["build_arch"]["strategy"]["matrix"]["include"]
+        variants = {"arm64", "x86_64", "universal"}
+        self.assertCountEqual([item["variant"] for item in matrix], variants - {"universal"})
+        for item in matrix:
+            self.assertEqual(item["runner"], "xcode-27")
+            self.assertEqual(item["archs"], item["variant"])
+        for steps in (CI["build-app"]["script"], [step.get("run", "") for step in jobs["build_arch"]["steps"]]):
+            build, = [command for command in steps if "scripts/ci/checked-build.py" in command]
+            self.assertIn('CODE_SIGN_IDENTITY="-"', build)
+            self.assertNotIn("CODE_SIGNING_ALLOWED=NO", build)
+        for name in ("build_arch", "build_universal", "analyze"):
+            job = jobs[name]
+            if name != "build_arch":
+                self.assertEqual(job["runs-on"], "xcode-27")
+            self.assertEqual(job["env"]["DEVELOPER_DIR"], "/Applications/Xcode_27.3.app/Contents/Developer")
+            commands = "\n".join(step.get("run", "") for step in job["steps"])
+            self.assertIn('test "$(xcrun --sdk macosx --show-sdk-version)" = 27.3', commands)
+            if name != "analyze":
+                self.assertIn("bash scripts/package-dmg.sh", commands)
+                self.assertIn("--version", commands)
+                self.assertIn("--build", commands)
+                self.assertIn("--write-checksums", commands)
+        self.assertIn("bash scripts/package-dmg.sh", "\n".join(CI["package-dmg"]["script"]))
+        self.assertIn("build/*.dmg.sha256", CI["package-dmg"]["artifacts"]["paths"])
+        self.assertIn('scripts/prepare-release.py --tag "$CI_COMMIT_TAG"', "\n".join(CI["audit:python"]["script"]))
+        release = next(step["with"] for step in jobs["release"]["steps"] if "files" in step.get("with", {}))
+        self.assertCountEqual(release["files"].splitlines(), [
+            f"dist/Moonlight-macOS-Enhanced-{variant}.dmg{suffix}"
+            for variant in variants for suffix in ("", ".sha256")])
+        self.assertTrue(release["fail_on_unmatched_files"])
+        self.assertFalse(release["overwrite_files"])
+
+    def test_release_images_require_a_complete_matching_set(self):
+        images = self.temp / "dist"
+        checksums = self.temp / "checksums"
+        images.mkdir()
+        checksums.mkdir()
+        for variant in ("arm64", "x86_64", "universal"):
+            image = images / f"Moonlight-macOS-Enhanced-{variant}.dmg"
+            image.write_bytes(variant.encode())
+            digest = hashlib.sha256(image.read_bytes()).hexdigest()
+            (checksums / (image.name + ".sha256")).write_text(f"{digest}  {image.name}\n")
+
+        def verify():
+            return run("bash", str(ROOT / "scripts/verify-release-images.sh"), "checksums", "dist",
+                       cwd=self.temp, env=self.env, check=False)
+
+        target = images / "Moonlight-macOS-Enhanced-arm64.dmg"
+        sidecar = checksums / (target.name + ".sha256")
+        record = sidecar.read_text()
+        sidecar.unlink()
+        self.assertNotEqual(verify().returncode, 0)
+        wrong = (checksums / "Moonlight-macOS-Enhanced-universal.dmg.sha256").read_text()
+        for malformed in [wrong, record + record, record[:32] + record[64:], record.replace("  ", "  ../")]:
+            sidecar.write_text(malformed)
+            self.assertNotEqual(verify().returncode, 0)
+        sidecar.write_text(record)
+        target.write_bytes(b"modified")
+        self.assertNotEqual(verify().returncode, 0)
+        target.unlink()
+        self.assertNotEqual(verify().returncode, 0)
+        target.write_bytes(b"arm64")
+        extra = images / "stale.dmg"
+        extra.write_bytes(b"extra")
+        self.assertNotEqual(verify().returncode, 0)
+        extra.unlink()
+        result = verify()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        for path in checksums.iterdir():
+            self.assertEqual((images / path.name).read_bytes(), path.read_bytes())
 
     def test_failed_smoke_stops_pipeline_without_log_artifacts(self):
         executable(self.root / "scripts/integration-test.sh", "#!/bin/sh\nexit 31\n")

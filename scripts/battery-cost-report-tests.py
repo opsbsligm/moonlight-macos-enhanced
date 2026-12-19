@@ -33,7 +33,10 @@ BATTERY = os.path.join(ROOT, "scripts", "assertion-battery.py")
 RESTORE_DEF = "    def restore_pending(report=True):"
 COST_DEF = "def report_cost():"
 HANDLER_DEF = "    def restore_and_return(signum, frame):"
-TOTAL_MARKER = "COST    "
+EXPECTED_REPORT = re.compile(
+    r"COST    \d+\.\ds total \| 2 aggregate cases mean 1\.5s \| 1 light cases mean 0\.5s\n"
+    r"COST    3 of 5 cases reached a verdict \(the run ended with 2 cases unjudged\)\n"
+    r"COST    self-proofs excused: 7\n")
 
 
 def _indented_body(lines, start):
@@ -95,7 +98,7 @@ def child_script(handler_source, restore_source, cost_source, path):
     test is which path prints a total, not what the numbers are.
     """
     return '''
-import os, signal, sys, time
+import io, os, signal, sys, time
 
 scratch = %r
 pending = {}
@@ -119,6 +122,20 @@ def restore_and_return(signum, frame):
 for _name in ("SIGINT", "SIGTERM", "SIGHUP"):
     signal.signal(getattr(signal, _name), restore_and_return)
 
+class PauseDuringFlush(io.FileIO):
+    first_write = True
+
+    def write(self, data):
+        announce, self.first_write = self.first_write, False
+        written = super().write(data)
+        if announce:
+            signal.pause()
+        return written
+
+if "--busy-stdout" in sys.argv:
+    pipe = PauseDuringFlush(1, "wb", closefd=False)
+    sys.stdout = io.TextIOWrapper(io.BufferedWriter(pipe), encoding="utf-8")
+
 with open(scratch, "w", encoding="utf-8") as handle:
     handle.write("clean\\n")
 pending[scratch] = "clean\\n"
@@ -131,11 +148,11 @@ while True:
        handler_source.rstrip("\n"))
 
 
-def interrupt_once(handler_source, restore_source, cost_source, signum):
+def interrupt_once(handler_source, restore_source, cost_source, signum, busy_stdout=False):
     """Send one signal to a child running the shipped restore path.
 
-    Returns (died_of_signal, restored, printed_total, why). Dying of the signal is a
-    negative return code, not any exit: a child that restored, printed, and then walked
+    Returns (died_of_signal, restored, output, why). Dying of the signal is the exact
+    negative signal number, not any exit: a child that restored, printed, and then walked
     on alive is the failure the sibling interrupt gate already refuses, and here it would
     also fake a clean summary the job never earned.
     """
@@ -144,11 +161,13 @@ def interrupt_once(handler_source, restore_source, cost_source, signum):
         script_path = os.path.join(scratch, "child.py")
         with open(script_path, "w", encoding="utf-8") as handle:
             handle.write(child_script(handler_source, restore_source, cost_source, path))
-        child = subprocess.Popen([sys.executable, script_path],
-                                 stdout=subprocess.PIPE, text=True)
+        command = [sys.executable, script_path]
+        if busy_stdout:
+            command.append("--busy-stdout")
+        child = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
         try:
-            if not child.stdout.readline().strip().isdigit():
-                return False, False, False, "the child never reported a pid"
+            if child.stdout.readline().strip() != str(child.pid):
+                return False, False, "", "the child never reported its pid"
             deadline = time.monotonic() + 10.0
             while time.monotonic() < deadline:
                 try:
@@ -158,25 +177,21 @@ def interrupt_once(handler_source, restore_source, cost_source, signum):
                     pass
                 time.sleep(0.02)
             else:
-                return False, False, False, "the child never reached the dirty state"
+                return False, False, "", "the child never reached the dirty state"
             os.kill(child.pid, getattr(signal, signum))
             # The output has to be read while the child dies; a pipe nobody drains can
             # keep a blocked writer alive, and then a quiet run and a stuck one look
             # the same from here.
-            output = []
             try:
-                code = child.wait(timeout=15)
+                output, _ = child.communicate(timeout=15)
             except subprocess.TimeoutExpired:
-                return False, True, False, ("%s was never delivered: the child was "
-                                            "still running 15s after its signal" % signum)
-            for line in child.stdout:
-                output.append(line)
+                return False, False, "", ("%s was never delivered: the child was "
+                                          "still running 15s after its signal" % signum)
             restored = open(path, encoding="utf-8").read() == "clean\n"
-            printed = any(TOTAL_MARKER in line for line in output)
-            if code >= 0:
-                return False, restored, printed, ("%s was handled and swallowed: the "
-                                                  "child exited %d" % (signum, code))
-            return True, restored, printed, ""
+            if child.returncode != -getattr(signal, signum):
+                return False, restored, output, ("expected %s, got return code %d"
+                                                 % (signum, child.returncode))
+            return True, restored, output, ""
         finally:
             if child.poll() is None:
                 child.kill()
@@ -220,21 +235,22 @@ def main():
               "the restore-path call moved, so the control planted nothing and proves "
               "nothing")
         if mutant:
-            died, _, printed, why = interrupt_once(handler, mutant, cost, "SIGTERM")
-            check(died and not printed,
+            died, restored, output, why = interrupt_once(handler, mutant, cost, "SIGTERM")
+            check(died and restored and not output,
                   "a restore that puts the tree back quietly is caught"
-                  if died and not printed else
-                  "the gate let the defect through: the child still printed a total "
-                  "(died=%s) so the total does not come from the restore path" % died)
+                  if died and restored and not output else
+                  "expected silent restore (died=%s restored=%s output=%r): %s"
+                  % (died, restored, output, why))
         print("%d failures" % len(failures))
         return 1 if failures else 0
 
-    died, restored, printed, why = interrupt_once(handler, restore, cost, "SIGTERM")
-    check(died and restored and printed,
-          "SIGTERM leaves the tree restored and prints the run's cost"
-          if died and restored and printed else
-          "SIGTERM gave died=%s restored=%s cost printed=%s: %s"
-          % (died, restored, printed, why or "the report never appeared"))
+    for busy in (False, True):
+        died, restored, output, why = interrupt_once(handler, restore, cost, "SIGTERM", busy)
+        passed = died and restored and EXPECTED_REPORT.fullmatch(output) is not None
+        case = "SIGTERM during stdout flush" if busy else "SIGTERM"
+        check(passed, "%s restores the tree and reports the cost exactly once" % case
+              if passed else "%s gave died=%s restored=%s output=%r: %s"
+              % (case, died, restored, output, why or "missing or malformed cost report"))
     print("%d failures" % len(failures))
     return 1 if failures else 0
 

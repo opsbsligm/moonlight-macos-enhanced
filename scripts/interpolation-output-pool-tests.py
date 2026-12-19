@@ -77,6 +77,7 @@ DRIVER = r"""
 #import <CoreMedia/CoreMedia.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <dispatch/dispatch.h>
+#import <string.h>
 
 @interface FakeRenderer : NSObject {
 @public
@@ -105,14 +106,15 @@ DRIVER = r"""
 }
 @end
 
-int main(void) {
+static CVPixelBufferRef newDestination(VTLowLatencyFrameInterpolationConfiguration *configuration,
+                                       VTFrameProcessor *session, BOOL reference) {
     @autoreleasepool {
-        VTLowLatencyFrameInterpolationConfiguration *configuration =
-            [[VTLowLatencyFrameInterpolationConfiguration alloc]
-                initWithFrameWidth:1920 frameHeight:1080 numberOfInterpolatedFrames:1];
-        if (configuration == nil) {
-            printf("scenario pool skipped\n");
-            return 0;
+        if (reference) {
+            CVPixelBufferRef native = NULL;
+            CVReturn result = CVPixelBufferCreate(kCFAllocatorDefault, 1920, 1080,
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                (__bridge CFDictionaryRef)configuration.destinationPixelBufferAttributes, &native);
+            return result == kCVReturnSuccess ? native : NULL;
         }
         FakeRenderer *renderer = [[FakeRenderer alloc] init];
         renderer->_interpolationOverloadStrikes = 3;
@@ -121,7 +123,6 @@ int main(void) {
             renderer->_interpolationOverloadStrikes != 3 || !renderer->_interpolationSuspended) {
             printf("scenario breaker refused=0\n"); return 0;
         }
-        VTFrameProcessor *session = [[VTFrameProcessor alloc] init];
         renderer->_frameInterpolationProcessor = session;
         BOOL built = [renderer ensureFrameInterpolationOutputPoolForConfiguration:configuration
                                                                sourcePixelFormat:0x34323076];
@@ -149,10 +150,28 @@ int main(void) {
         CVReturn status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault,
                                                              renderer->_frameInterpolationOutputPool,
                                                              &buffer);
+        CVPixelBufferPoolRelease(renderer->_frameInterpolationOutputPool);
         if (status != kCVReturnSuccess || buffer == NULL) {
             printf("scenario pool ready=1 buffer=0\n");
             return 0;
         }
+        return buffer;
+    }
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        VTLowLatencyFrameInterpolationConfiguration *configuration =
+            [[VTLowLatencyFrameInterpolationConfiguration alloc]
+                initWithFrameWidth:1920 frameHeight:1080 numberOfInterpolatedFrames:1];
+        if (configuration == nil) {
+            printf("scenario pool skipped\n");
+            return 0;
+        }
+        VTFrameProcessor *session = [[VTFrameProcessor alloc] init];
+        CVPixelBufferRef buffer = newDestination(configuration, session,
+                                                argc == 2 && strcmp(argv[1], "--native") == 0);
+        if (!buffer) return 0;
         CVPixelBufferPoolRef sourcePool = NULL;
         NSDictionary *sourceAttributes = @{
             (id)kCVPixelBufferPixelFormatTypeKey: @(0x34323076),
@@ -160,8 +179,8 @@ int main(void) {
             (id)kCVPixelBufferHeightKey: @1080,
             (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
         };
-        CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL,
-                                (__bridge CFDictionaryRef)sourceAttributes, &sourcePool);
+        if (CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL,
+                (__bridge CFDictionaryRef)sourceAttributes, &sourcePool) != kCVReturnSuccess) return 1;
         printf("scenario pool ready=1 buffer=1 width=%zu height=%zu fmt=0x%X\n",
                CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer),
                (unsigned)CVPixelBufferGetPixelFormatType(buffer));
@@ -176,15 +195,15 @@ int main(void) {
             return 0;
         }
         CVPixelBufferRef source = NULL, previous = NULL;
-        CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, sourcePool, &source);
-        CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, sourcePool, &previous);
-        CMTime pts = CMTimeMake(33, 1000);
+        if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, sourcePool, &source) != kCVReturnSuccess ||
+            CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, sourcePool, &previous) != kCVReturnSuccess) return 1;
         VTFrameProcessorFrame *sourceFrame =
-            [[VTFrameProcessorFrame alloc] initWithBuffer:source presentationTimeStamp:pts];
+            [[VTFrameProcessorFrame alloc] initWithBuffer:source presentationTimeStamp:CMTimeMake(4, 60)];
         VTFrameProcessorFrame *previousFrame =
-            [[VTFrameProcessorFrame alloc] initWithBuffer:previous presentationTimeStamp:pts];
+            [[VTFrameProcessorFrame alloc] initWithBuffer:previous presentationTimeStamp:CMTimeMake(2, 60)];
         VTFrameProcessorFrame *destinationFrame =
-            [[VTFrameProcessorFrame alloc] initWithBuffer:buffer presentationTimeStamp:pts];
+            [[VTFrameProcessorFrame alloc] initWithBuffer:buffer presentationTimeStamp:CMTimeMake(3, 60)];
+        if (!sourceFrame || !previousFrame || !destinationFrame) return 1;
         VTLowLatencyFrameInterpolationParameters *params =
             [[VTLowLatencyFrameInterpolationParameters alloc]
                 initWithSourceFrame:sourceFrame
@@ -195,26 +214,22 @@ int main(void) {
             printf("scenario submit ok=0 err=init\n");
         } else {
             dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
-            __block NSInteger code = 0;
-            __block BOOL timedOut = YES;
+            __block NSError *failure = nil;
             [session processWithParameters:params
                          completionHandler:^(id<VTFrameProcessorParameters> completed, NSError *error) {
-                code = error == nil ? 0 : error.code;
-                timedOut = NO;
+                failure = error;
                 dispatch_semaphore_signal(semaphore);
             }];
             if (dispatch_semaphore_wait(semaphore,
                     dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0) {
-                timedOut = NO;
+                id underlying = failure.userInfo[NSUnderlyingErrorKey];
+                NSInteger cause = [underlying isKindOfClass:NSError.class] ? [(NSError *)underlying code] :
+                    [underlying isKindOfClass:NSNumber.class] ? [underlying integerValue] : 0;
+                printf("scenario submit ok=%d err=%ld vt=%d cause=%ld\n", failure == nil,
+                       (long)failure.code, [failure.domain isEqualToString:VTFrameProcessorErrorDomain],
+                       (long)cause);
             } else {
-                code = -1;
-            }
-            printf("scenario submit ok=%d err=%ld\n", code == 0 && !timedOut, (long)code);
-            if (code == -19730) {
-                // A started session whose pipeline cannot run at all (headless CI
-                // VMs report the unknown-error code for any submit) cannot adjudicate
-                // format claims; say so instead of failing them.
-                printf("scenario submit capability=0\n");
+                printf("scenario submit ok=0 err=timeout\n");
             }
         }
         if (source) CVPixelBufferRelease(source);
@@ -267,7 +282,7 @@ def build(source, resolver=None, pool=None):
             .replace("@@POOL@@", definition_span(source, POOL) if pool is None else pool))
 
 
-def compiled(source, name, clang, sdk):
+def compiled(source, name, clang, sdk, *arguments):
     with tempfile.TemporaryDirectory() as work:
         path = os.path.join(work, name + ".m")
         with open(path, "w", encoding="utf-8") as handle:
@@ -278,8 +293,32 @@ def compiled(source, name, clang, sdk):
         built = subprocess.run(command, capture_output=True, text=True)
         if built.returncode != 0:
             return None, (built.stdout + built.stderr).strip()[-1800:]
-        ran = subprocess.run([os.path.join(work, name)], capture_output=True, text=True)
-        return ran.stdout, (ran.stdout + ran.stderr).strip()[-1800:]
+        ran = subprocess.run([os.path.join(work, name), *arguments], capture_output=True, text=True, timeout=30)
+        return ran.stdout if ran.returncode == 0 else None, (ran.stdout + ran.stderr).strip()[-1800:]
+
+
+def fields_from(output):
+    lines = [line for line in output.splitlines() if line.startswith("scenario ")]
+    return dict(pair.split("=", 1) for line in lines for pair in line.split()[2:] if "=" in pair)
+
+
+def hosted_mac_vm():
+    if os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted":
+        return False
+
+    def sysctl(name):
+        result = subprocess.run(["/usr/sbin/sysctl", "-n", name], capture_output=True, text=True)
+        return result.stdout.strip() if result.returncode == 0 else ""
+
+    return sysctl("kern.hv_vmm_present") == "1" or sysctl("hw.model").startswith("VirtualMac")
+
+
+def unavailable_on_vm(virtual, native, shipping):
+    required = {"ready": "1", "buffer": "1", "width": "1920", "height": "1080",
+                "fmt": "0x34323076", "ok": "0", "vt": "1"}
+    return (virtual and native.get("err") in ("-19730", "-19740") and "cause" in native
+            and native["err"] == shipping.get("err") and native["cause"] == shipping.get("cause")
+            and all(native.get(key) == shipping.get(key) == value for key, value in required.items()))
 
 
 failures = []
@@ -294,6 +333,18 @@ def check(ok, message):
 def main():
     source = read(RENDERER)
     print("-- does the interpolation output pool really exist --")
+
+    rejected = dict(ready="1", buffer="1", width="1920", height="1080", fmt="0x34323076",
+                    ok="0", vt="1", err="-19740", cause="-50")
+    check(unavailable_on_vm(True, rejected, rejected) and not unavailable_on_vm(False, rejected, rejected),
+          "matching processor failures can only diagnose a hosted virtual Mac")
+    for invalid in [dict(rejected, err="-19741"), dict(rejected, fmt="0x42475241"), dict(rejected, vt="0"), {}]:
+        check(not unavailable_on_vm(True, invalid, invalid), "matching invalid controls still fail")
+    for difference in [dict(ok="1", err="0"), dict(fmt="0x42475241"), dict(err="timeout"),
+                       dict(err="-19741"), dict(vt="0"), dict(cause="0"), dict(width="0")]:
+        altered = dict(rejected, **difference)
+        check(not unavailable_on_vm(True, altered, rejected) and not unavailable_on_vm(True, rejected, altered),
+              "a mismatched reference or shipping callback is never excused: %s" % difference)
 
     resolver = definition_span(source, RESOLVER)
     pool = definition_span(source, POOL)
@@ -317,7 +368,7 @@ def main():
         clang, sdk = apple_toolchain.clang_and_sdk("interpolation output pool probe")
     except SystemExit as error:  # a host with no Apple compiler is a skip
         print("%s" % error)
-        return 0
+        return 1 if sys.platform == "darwin" and os.getenv("CI") else 0
 
     # --- the shipping methods, on real VideoToolbox --------------------------
     out, log = compiled(build(source), "clean", clang, sdk)
@@ -327,11 +378,10 @@ def main():
     if out is None:
         return finish()
     if "skipped" in out:
-        print("     skipped: this host has no low-latency interpolation configuration")
+        check(not os.getenv("CI"), "this host has no low-latency interpolation configuration")
         return finish()
     print("     %s" % out.strip())
-    lines = [line for line in out.splitlines() if line.startswith("scenario")]
-    fields = dict(pair.split("=") for line in lines for pair in line.split()[2:])
+    fields = fields_from(out)
     check(fields.get("ready") == "1",
           "a real 1920x1080 configuration builds an output pool (the pre-fix "
           "code answered -6682 here and interpolation never mounted)")
@@ -354,16 +404,22 @@ def main():
         if bad is not None:
             check("scenario breaker" in bad and "=0" in bad and "fresh=1 cached=1 rebuild=1 refused=1" not in bad,
                   name + " is caught by actual pool lifecycle replay")
-    can_process = "capability=0" not in out
-    if can_process:
-        check(fields.get("ok") == "1",
+    reference, log = compiled(build(source), "native", clang, sdk, "--native")
+    native = fields_from(reference or "")
+    virtual = hosted_mac_vm()
+    print("     native control (hosted VM=%s): %s" % (virtual, (reference or "").strip()))
+    check(native.get("ready") == native.get("buffer") == "1" and native.get("width") == "1920"
+          and native.get("height") == "1080" and native.get("fmt") == "0x34323076",
+          "CoreVideo allocates a native 420v control without either renderer method")
+    unavailable = unavailable_on_vm(virtual, native, fields)
+    if not unavailable:
+        check(native.get("ok") == "1" and native.get("err") == "0", "the native control processes a frame")
+        check(fields.get("ok") == "1" and fields.get("err") == "0",
               "the shipping pool's buffer submits to a started session and the callback "
               "reports success (a BGRA destination reported -19740 for every frame)")
     else:
-        print("     skip  submit adjudication: this host starts the session but its "
-              "frame-processing pipeline reports -19730 for any submit (headless CI); "
-              "the format claim below is still checked, the submit claim runs on any "
-              "machine with a working pipeline")
+        print("     hosted VM cannot process native or renderer 420v (VT %s); "
+              "real interpolation must pass on the physical Mac" % native["err"])
 
     # --- the old code has to fail these same assertions ----------------------
     legacy, log = compiled(build(source, resolver=LEGACY_RESOLVER), "legacy", clang, sdk)
@@ -402,16 +458,14 @@ def main():
         print("     %s" % overridden.strip())
         check("fmt=0x42475241" in overridden,
               "the mutation really ships BGRA destinations (reported %r)" % overridden.strip())
-        if can_process:
+        if not unavailable or native["err"] == "-19740":
             check("ok=0 err=-19740" in overridden,
                   "the probe catches the override bug where it actually hurt: the pool "
                   "builds, the buffers exist, and every submit fails -19740 (reported %r)"
                   % overridden.strip())
         else:
-            check("ok=0" in overridden,
-                  "on a host that can submit frames the override must fail the submit; "
-                  "this host cannot submit, so the probe only confirms the BGRA "
-                  "destination never produced a frame (reported %r)" % overridden.strip())
+            check(fields_from(overridden).get("err") in ("-19730", "-19740") and "ok=0" in overridden,
+                  "even without a working native session the BGRA mutation must be rejected by VT")
 
     return finish()
 

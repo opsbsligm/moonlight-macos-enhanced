@@ -61,15 +61,15 @@ def report_cost():
     def mean(values):
         return sum(values) / len(values) if values else 0.0
 
-    print("COST    %.1fs total | %d aggregate cases mean %.1fs | %d light cases mean %.1fs"
-          % (total, len(AGGREGATE_SECONDS), mean(AGGREGATE_SECONDS),
-             len(LIGHT_SECONDS), mean(LIGHT_SECONDS)), flush=True)
-    print("COST    %d of %d cases reached a verdict (%s)"
-          % (done, len(MUTATIONS),
-             "the run got through all of them" if settled >= len(MUTATIONS) else
-             "the run ended with %d cases unjudged" % (len(MUTATIONS) - settled)),
-          flush=True)
-    print("COST    self-proofs excused: %d" % SELF_PROOFS_EXCUSED, flush=True)
+    outcome = ("the run got through all of them" if settled >= len(MUTATIONS) else
+               "the run ended with %d cases unjudged" % (len(MUTATIONS) - settled))
+    report = ("COST    %.1fs total | %d aggregate cases mean %.1fs | %d light cases mean %.1fs\n"
+              "COST    %d of %d cases reached a verdict (%s)\n"
+              "COST    self-proofs excused: %d\n"
+              % (total, len(AGGREGATE_SECONDS), mean(AGGREGATE_SECONDS),
+                 len(LIGHT_SECONDS), mean(LIGHT_SECONDS), done, len(MUTATIONS),
+                 outcome, SELF_PROOFS_EXCUSED))
+    os.write(1, report.encode("ascii"))
 
 
 HID = os.path.join(root, "Limelight", "Input", "HIDSupport.m")
@@ -2710,7 +2710,7 @@ def main():
 
     print("\n%d/%d mutations caught"
           % (len(MUTATIONS) - len(missed) - len(unapplied) - len(unproved),
-             len(MUTATIONS)))
+             len(MUTATIONS)), flush=True)
     # The cost of the run, split by the two shapes of judge, because the ceiling is
     # a question about the aggregate half and a single mean over both hid that. The
     # excuse count is here for the same reason: without it a trim that never fired

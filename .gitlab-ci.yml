@@ -106,6 +106,9 @@ audit:python:
       # See scripts/ci/bootstrap-python.sh and the WF026 rule in workflow-audit.py.
       . scripts/ci/bootstrap-python.sh "$venv_dir"
       python scripts/ci/test_pipeline.py
+      if [[ "${CI_COMMIT_TAG:-}" == v* ]]; then
+        python scripts/prepare-release.py --tag "$CI_COMMIT_TAG"
+      fi
       bash scripts/local-gates.sh --self-test
       python scripts/project_identity.py --self-test
       python scripts/credential-scan-audit.py --self-test
@@ -580,7 +583,7 @@ package-dmg:
     # package-dmg.sh reads CFBundleShortVersionString + CFBundleVersion from
     # Info.plist and names the DMG "Moonlight-<ver>-build<num>.dmg" — this
     # guarantees DMG name == app version, regardless of CI context.
-    - zsh scripts/package-dmg.sh
+    - bash scripts/package-dmg.sh
         "$DERIVED_DATA_PATH/Build/Products/$CONFIGURATION/MoonlightEnhanced.app"
     # Audit the image this job just made, in the job that made it. The image is what a
     # user downloads, and until now nothing on the source of truth ever opened one:
@@ -595,12 +598,13 @@ package-dmg:
     - |
       for image in build/*.dmg; do
         python3 scripts/dmg-audit.py "$image" \
-          --version "$expected_version" --build "$expected_build" --commit "$CI_COMMIT_SHA"
+          --version "$expected_version" --build "$expected_build" --commit "$CI_COMMIT_SHA" --write-checksums
       done
   artifacts:
     paths:
       - build/*.dmg
-    expire_in: 30 days
+      - build/*.dmg.sha256
+    expire_in: 7 days
   rules:
     - if: '$CI_COMMIT_TAG'
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'

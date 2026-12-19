@@ -107,18 +107,16 @@ def write_checksum(image, directory=None):
 
 
 def read_checksum(sidecars):
-    """Map basename -> expected hash across one or more sidecar files."""
+    """Each generated sidecar must name exactly its own image."""
     wanted = {}
     for path in sidecars:
-        for line in open(path, encoding="utf-8"):
-            line = line.strip()
-            if not line:
-                continue
-            parts = line.split()
-            if len(parts) < 2 or len(parts[0]) not in (32, 64):
-                raise SystemExit("error: %s has a line that is not a checksum line: %r"
-                                 % (path, line))
-            wanted[os.path.basename(parts[1].lstrip("*"))] = parts[0].lower()
+        with open(path, encoding="utf-8") as handle:
+            record = re.fullmatch(r"([0-9a-f]{64})  ([^/\r\n]+)\n?", handle.read())
+        if not record or record[2] + ".sha256" != os.path.basename(path):
+            raise SystemExit("error: expected a single matching SHA-256 record in %s" % path)
+        if record[2] in wanted:
+            raise SystemExit("error: duplicate checksum for %s" % record[2])
+        wanted[record[2]] = record[1]
     if not wanted:
         raise SystemExit("error: %s record no checksums, so nothing would be verified"
                          % ", ".join(sidecars))
@@ -179,36 +177,38 @@ class Mounted:
         # noowners/nodev volume -- the Mac mini runner sets TMPDIR to its external
         # DATA disk, and pipeline 1493 lost package-dmg twice to exactly this.
         # Fall back to the system-filesystem temp dir before calling it a failure.
-        attempts = [(tempfile.mkdtemp(prefix="dmg-audit-"),
-                     "the runner's TMPDIR")]
+        attempts = [(None, "dmg-audit-", "the runner's TMPDIR")]
         # The fallback must not follow TMPDIR, or a nodev TMPDIR makes the fallback
         # land on the same refusing volume. /var/tmp lives on the system volume.
         system_temp = "/var/tmp" if os.path.isdir("/var/tmp") else tempfile.gettempdir()
-        attempts.append((tempfile.mkdtemp(dir=system_temp,
-                                          prefix="dmg-audit-sys-"),
-                         "the system temp dir"))
-        for holder, where in attempts:
+        attempts.append((system_temp, "dmg-audit-sys-", "the system temp dir"))
+        for directory, prefix, where in attempts:
+            holder = tempfile.mkdtemp(dir=directory, prefix=prefix)
             self.point = os.path.join(holder, "mnt")  # hdiutil wants it not to exist yet
             result = subprocess.run([HDIUTIL, "attach", "-readonly", "-nobrowse",
                                      "-mountpoint", self.point, self.image],
                                     capture_output=True, text=True)
             if result.returncode == 0:
-                if holder != attempts[0][0]:
+                if directory is not None:
                     print("note image mounted from %s after %s refused it"
-                          % (where, attempts[0][1]))
+                          % (where, attempts[0][2]))
                 return self.point
             detail = (result.stdout + result.stderr).strip().splitlines()
             reason = detail[-1] if detail else "no reason given"
             # a failed attach leaves the mount point gone or half made; tolerate both
-            shutil.rmtree(self.point, ignore_errors=True)
-            shutil.rmtree(holder, ignore_errors=True)
+            self.remove_holder()
         raise SystemExit("error: %s could not be mounted from %s or %s: %s"
-                         % (self.image, attempts[0][1], attempts[1][1], reason))
+                         % (self.image, attempts[0][2], attempts[1][2], reason))
 
     def __exit__(self, *_):
-        subprocess.run([HDIUTIL, "detach", "-force", self.point],
-                       capture_output=True, text=True)
-        shutil.rmtree(os.path.dirname(self.point), ignore_errors=True)
+        subprocess.run([HDIUTIL, "detach", self.point],
+                       capture_output=True, text=True, check=True)
+        self.remove_holder()
+
+    def remove_holder(self):
+        if os.path.exists(self.point):
+            os.rmdir(self.point)
+        os.rmdir(os.path.dirname(self.point))
 
 
 def localization_findings(app, info, tables):
@@ -269,7 +269,7 @@ def verify_commit(info, expected):
         raise SystemExit("error: the DMG commit does not match the release pipeline")
 
 
-def inspect(image, version=None, build=None, tables=None, commit=None):
+def inspect(image, version=None, build=None, tables=None, commit=None, check_helper=False):
     """Require the shape every installer needs, and report what is inside it."""
     problems = []
     with Mounted(image) as point:
@@ -293,6 +293,8 @@ def inspect(image, version=None, build=None, tables=None, commit=None):
                     info = plistlib.load(handle)
                 if commit is not None:
                     verify_commit(info, commit)
+                if check_helper:
+                    verify_helper(app, info)
                 mismatch = False
                 for key, want in (("CFBundleShortVersionString", version),
                                   ("CFBundleVersion", build)):
@@ -421,7 +423,7 @@ def self_test():
         good = os.path.join(workspace, "Moonlight-Enhanced.dmg")
         build_image(os.path.join(workspace, "staged-good"), good, with_link=True,
                     localizations=tables, info=prompt)
-        inspect(good, version="9.9.9", build="1", tables=expected, commit=revision)
+        check_mount_cleanup(good, expected, revision)
         expect_rejection("an image from another commit with the same version and build",
                          lambda: inspect(good, version="9.9.9", build="1", commit="b" * 40))
         hdiutil_verify(good)
@@ -501,11 +503,6 @@ def self_test_mount_fallback(image):
     the system volume; case 2 proves the error names both locations when even
     the fallback refuses.
     """
-    # Mounted.__exit__ rmtrees the volume that held its mount point, so the image
-    # lives next to the volumes the test creates. Build it here rather than reusing
-    # the caller's fixture: by the time this runs, self_test has deliberately
-    # corrupted that image to exercise the checksum gate, and a broken UDZO fails
-    # to attach for a different reason than the nodev refusal this case is about.
     holder = tempfile.mkdtemp(prefix="dmg-audit-mnt-fallback-")
     image = os.path.join(holder, "image.dmg")
     build_image(os.path.join(holder, "staged"), image, with_link=True)
@@ -587,6 +584,71 @@ def self_test_mount_fallback(image):
         shutil.rmtree(holder, ignore_errors=True)
 
 
+def check_mount_cleanup(image, tables, revision):
+    from unittest.mock import patch
+
+    created = []
+    allocate = tempfile.mkdtemp
+
+    def record(*args, **kwargs):
+        holder = allocate(*args, **kwargs)
+        created.append(holder)
+        return holder
+
+    with patch.object(tempfile, "mkdtemp", record):
+        inspect(image, version="9.9.9", build="1", tables=tables, commit=revision)
+    if not created or any(os.path.lexists(holder) for holder in created):
+        raise AssertionError("the image audit must release every mount directory")
+
+
+def helper_plist(binary):
+    commands = subprocess.check_output(["/usr/bin/otool", "-l", binary], text=True)
+    sections = re.findall(r"sectname __info_plist\s+segname __TEXT\s+addr \S+\s+"
+                          r"size (0x[0-9a-fA-F]+)\s+offset (\d+)", commands)
+    if len(sections) != 1:
+        raise SystemExit("error: expected one embedded AWDL helper Info.plist per slice")
+    size, offset = sections[0]
+    with open(binary, "rb") as handle:
+        handle.seek(int(offset))
+        return plistlib.loads(handle.read(int(size, 16)))
+
+
+def verify_helper_metadata(app_info, helper_info):
+    identifier = app_info["CFBundleIdentifier"]
+    label = identifier + ".AwdlPrivilegedHelper"
+    requirement = ('identifier "%s" and anchor apple generic and certificate leaf[subject.CN] = '
+                   '"Sign to Run Locally" and certificate 1[field.1.2.840.113635.100.6.2.1] exists')
+    if app_info.get("SMPrivilegedExecutables") != {label: requirement % label}:
+        raise SystemExit("error: the app lost its AWDL helper requirement")
+    if (helper_info.get("CFBundleIdentifier") != label or
+            helper_info.get("CFBundleVersion") != app_info["CFBundleVersion"] or
+            helper_info.get("SMAuthorizedClients") != [requirement % identifier]):
+        raise SystemExit("error: the AWDL helper identity, build or authorized client does not match the app")
+
+
+def verify_helper(app, info):
+    identifier = info.get("CFBundleIdentifier", "")
+    if not re.fullmatch(r"[A-Za-z0-9.-]+", identifier):
+        raise SystemExit("error: invalid app identifier")
+    helper = os.path.join(app, "Contents", "Library", "LaunchServices", identifier + ".AwdlPrivilegedHelper")
+    executable = os.path.join(app, MACOS_DIR, project_identity.bundle_executable(app))
+
+    def slices(path):
+        return set(subprocess.check_output(["/usr/bin/lipo", "-archs", path], text=True).split())
+
+    arches = slices(helper)
+    if not arches or arches != slices(executable) or not arches <= {"arm64", "x86_64"}:
+        raise SystemExit("error: AWDL helper and app architectures must match")
+    with tempfile.TemporaryDirectory(prefix="dmg-audit-helper-") as directory:
+        for arch in sorted(arches):
+            binary = helper
+            if len(arches) > 1:
+                binary = os.path.join(directory, arch)
+                subprocess.run(["/usr/bin/lipo", helper, "-thin", arch, "-output", binary], check=True)
+            verify_helper_metadata(info, helper_plist(binary))
+            print("ok AWDL helper requirements %s" % arch)
+
+
 def self_test_checksums():
     """The ubuntu half of the rule: the sidecar binds the exact bytes, or it is worthless."""
     revision = "a" * 40
@@ -595,6 +657,19 @@ def self_test_checksums():
     expect_rejection("a different revision", lambda: verify_commit({"MLGitCommit": "b" * 40}, revision))
     for invalid in ("", "unknown", "0" * 40, revision[:8], revision.upper()):
         expect_rejection("invalid release identity", lambda: verify_commit({"MLGitCommit": invalid}, invalid))
+    identifier = "org.example.Player"
+    label = identifier + ".AwdlPrivilegedHelper"
+    rule = ('identifier "%s" and anchor apple generic and certificate leaf[subject.CN] = '
+            '"Sign to Run Locally" and certificate 1[field.1.2.840.113635.100.6.2.1] exists')
+    app = dict(CFBundleIdentifier=identifier, CFBundleVersion="12", SMPrivilegedExecutables={label: rule % label})
+    helper = dict(CFBundleIdentifier=label, CFBundleVersion="12", SMAuthorizedClients=[rule % identifier])
+    verify_helper_metadata(app, helper)
+    blank = (rule % label).replace("Sign to Run Locally", "")
+    expect_rejection("an empty signing name", lambda: verify_helper_metadata(
+        dict(app, SMPrivilegedExecutables={label: blank}), helper))
+    for change in (dict(SMAuthorizedClients=None), dict(SMAuthorizedClients=[rule % label]),
+                   dict(SMAuthorizedClients=[rule % identifier, rule % label]), dict(CFBundleVersion="11")):
+        expect_rejection("mismatched helper metadata", lambda: verify_helper_metadata(app, dict(helper, **change)))
     workspace = tempfile.mkdtemp(prefix="dmg-audit-sum-")
     try:
         image = os.path.join(workspace, "Moonlight-macOS-Enhanced-x86_64.dmg")
@@ -670,7 +745,7 @@ def main():
         if not args.skip_image_check:
             hdiutil_verify(image)
             inspect(image, version=args.version, build=args.build, commit=args.commit,
-                    tables=read_tables(args.localizations_from))
+                    tables=read_tables(args.localizations_from), check_helper=args.commit is not None)
         if args.write_checksums:
             print("wrote %s" % write_checksum(image))
 

@@ -107,7 +107,7 @@ echo "Build output: $APP_PATH"
 # Step 3: Package DMG
 if [[ "$SKIP_DMG" -eq 0 && "$CONFIGURATION" == "Release" ]]; then
   echo "=== Step 3: Package DMG ==="
-  zsh "${SCRIPT_DIR}/package-dmg.sh" "$APP_PATH"
+  bash "${SCRIPT_DIR}/package-dmg.sh" "$APP_PATH"
 else
   echo "=== Step 3: Skipping DMG (debug or --no-dmg) ==="
 fi
