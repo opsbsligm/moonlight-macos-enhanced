@@ -537,8 +537,8 @@ static NSString *ReportFeatureSwitch(NSDictionary<NSString *, NSNumber *> *switc
                                      NSString *key) {
     NSNumber *value = switches[key];
     return [NSString stringWithFormat:@"%@: %@", key,
-                                       value ? ReportYesNo(value.boolValue)
-                                             : @"unknown (no value written)"];
+                                       value != nil ? ReportYesNo(value.boolValue)
+                                                    : @"unknown (no value written)"];
 }
 
 static NSString *ReportFeatureString(NSDictionary<NSString *, NSString *> *values,
@@ -730,7 +730,7 @@ static NSString *MachineParamState(DiagnosticsFeatureParam *param, double effect
     for (NSString *key in [self featureSwitchKeys]) {
         NSNumber *value = state.switches[key];
         [lines addObject:[NSString stringWithFormat:@"ml.switch.%@=%@", key,
-                          value ? (value.boolValue ? @"on" : @"off") : @"unknown"]];
+                          value != nil ? (value.boolValue ? @"on" : @"off") : @"unknown"]];
     }
 
     NSString *mouseMode = state.pointerState[@"mouseMode"];

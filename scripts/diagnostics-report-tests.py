@@ -1563,8 +1563,9 @@ MUTATIONS = (
      '    if (!state.hasVideoStats) {\n        // A zero here would read as',
      '    if (NO) {\n        // A zero here would read as'),
     ("a switch this build never wrote is reported as off",
-     '                                             : @"unknown (no value written)"];',
-     '                                             : ReportYesNo(NO)];'),
+     'value != nil ? ReportYesNo(value.boolValue)\n'
+     '                                                    : @"unknown (no value written)"];',
+     'value != nil ? ReportYesNo(value.boolValue) : ReportYesNo(NO)];'),
     ("a pointer path that was never recorded prints as an empty field",
      '    return [NSString stringWithFormat:@"%@: %@", label,\n'
      '                                       value.length > 0 ? value : @"unknown (not recorded)"];',
@@ -1590,8 +1591,8 @@ MUTATIONS = (
     # The machine block is graded by a checker, so its defects are shape defects: the text still
     # reads correctly to a person, and only a parser notices.
     ("a switch the app could not read degrades to a verdict in the machine block",
-     "value ? (value.boolValue ? @\"on\" : @\"off\") : @\"unknown\"]];",
-     "value ? (value.boolValue ? @\"on\" : @\"off\") : @\"off\"]];"),
+     "value != nil ? (value.boolValue ? @\"on\" : @\"off\") : @\"unknown\"]];",
+     "value != nil ? (value.boolValue ? @\"on\" : @\"off\") : @\"off\"]];"),
     ("the machine block mistakes window age for the duration of a stall",
      '(unsigned long long)state.videoStallDurationMs]];\n            }\n            // Match the stream health',
      '(unsigned long long)state.videoMeasurementAgeMs]];\n            }\n            // Match the stream health'),

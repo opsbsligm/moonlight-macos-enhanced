@@ -203,9 +203,10 @@ def derived_sources():
 # Some vendored libraries are imported by package name (`#include "enet/unix.h"`), so
 # the directory that has to be on the search path holds no headers of its own -- only
 # a subdirectory named after the package. Walking for headers would miss them.
+ENET_INCLUDE = os.path.join("moonlight-common", "moonlight-common-c", "enet", "include")
 PACKAGE_ROOTS = (
     "libs",
-    os.path.join("moonlight-common", "moonlight-common-c", "enet", "include"),
+    ENET_INCLUDE,
     os.path.join("moonlight-common", "moonlight-common-c", "nanors"),
 )
 
@@ -242,7 +243,9 @@ def include_dirs(sdk):
     for headers in framework_header_dirs():
         includes.add(headers)
     for base in ("Limelight", "moonlight-common"):
-        for current, _, files in os.walk(os.path.join(ROOT, base)):
+        for current, directories, files in os.walk(os.path.join(ROOT, base)):
+            if current == os.path.join(ROOT, ENET_INCLUDE):
+                directories.clear()
             if any(name.endswith(".h") for name in files):
                 includes.add(current)
     sources = derived_sources()
@@ -298,6 +301,7 @@ def controls(clang, flags):
     """
     findings = []
     probe = """#import "StreamViewController_Internal.h"
+#include <time.h>
 
 @interface MLCompileAuditProbe : NSObject
 - (void)probe;
@@ -305,6 +309,7 @@ def controls(clang, flags):
 
 @implementation MLCompileAuditProbe
 - (void)probe {
+    (void)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     [self mlThisSelectorExistsNowhere];
 }
 @end

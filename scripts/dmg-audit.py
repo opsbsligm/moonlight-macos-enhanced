@@ -177,36 +177,38 @@ class Mounted:
         # noowners/nodev volume -- the Mac mini runner sets TMPDIR to its external
         # DATA disk, and pipeline 1493 lost package-dmg twice to exactly this.
         # Fall back to the system-filesystem temp dir before calling it a failure.
-        attempts = [(tempfile.mkdtemp(prefix="dmg-audit-"),
-                     "the runner's TMPDIR")]
+        attempts = [(None, "dmg-audit-", "the runner's TMPDIR")]
         # The fallback must not follow TMPDIR, or a nodev TMPDIR makes the fallback
         # land on the same refusing volume. /var/tmp lives on the system volume.
         system_temp = "/var/tmp" if os.path.isdir("/var/tmp") else tempfile.gettempdir()
-        attempts.append((tempfile.mkdtemp(dir=system_temp,
-                                          prefix="dmg-audit-sys-"),
-                         "the system temp dir"))
-        for holder, where in attempts:
+        attempts.append((system_temp, "dmg-audit-sys-", "the system temp dir"))
+        for directory, prefix, where in attempts:
+            holder = tempfile.mkdtemp(dir=directory, prefix=prefix)
             self.point = os.path.join(holder, "mnt")  # hdiutil wants it not to exist yet
             result = subprocess.run([HDIUTIL, "attach", "-readonly", "-nobrowse",
                                      "-mountpoint", self.point, self.image],
                                     capture_output=True, text=True)
             if result.returncode == 0:
-                if holder != attempts[0][0]:
+                if directory is not None:
                     print("note image mounted from %s after %s refused it"
-                          % (where, attempts[0][1]))
+                          % (where, attempts[0][2]))
                 return self.point
             detail = (result.stdout + result.stderr).strip().splitlines()
             reason = detail[-1] if detail else "no reason given"
             # a failed attach leaves the mount point gone or half made; tolerate both
-            shutil.rmtree(self.point, ignore_errors=True)
-            shutil.rmtree(holder, ignore_errors=True)
+            self.remove_holder()
         raise SystemExit("error: %s could not be mounted from %s or %s: %s"
-                         % (self.image, attempts[0][1], attempts[1][1], reason))
+                         % (self.image, attempts[0][2], attempts[1][2], reason))
 
     def __exit__(self, *_):
-        subprocess.run([HDIUTIL, "detach", "-force", self.point],
-                       capture_output=True, text=True)
-        shutil.rmtree(os.path.dirname(self.point), ignore_errors=True)
+        subprocess.run([HDIUTIL, "detach", self.point],
+                       capture_output=True, text=True, check=True)
+        self.remove_holder()
+
+    def remove_holder(self):
+        if os.path.exists(self.point):
+            os.rmdir(self.point)
+        os.rmdir(os.path.dirname(self.point))
 
 
 def localization_findings(app, info, tables):
@@ -419,7 +421,7 @@ def self_test():
         good = os.path.join(workspace, "Moonlight-Enhanced.dmg")
         build_image(os.path.join(workspace, "staged-good"), good, with_link=True,
                     localizations=tables, info=prompt)
-        inspect(good, version="9.9.9", build="1", tables=expected, commit=revision)
+        check_mount_cleanup(good, expected, revision)
         expect_rejection("an image from another commit with the same version and build",
                          lambda: inspect(good, version="9.9.9", build="1", commit="b" * 40))
         hdiutil_verify(good)
@@ -499,11 +501,6 @@ def self_test_mount_fallback(image):
     the system volume; case 2 proves the error names both locations when even
     the fallback refuses.
     """
-    # Mounted.__exit__ rmtrees the volume that held its mount point, so the image
-    # lives next to the volumes the test creates. Build it here rather than reusing
-    # the caller's fixture: by the time this runs, self_test has deliberately
-    # corrupted that image to exercise the checksum gate, and a broken UDZO fails
-    # to attach for a different reason than the nodev refusal this case is about.
     holder = tempfile.mkdtemp(prefix="dmg-audit-mnt-fallback-")
     image = os.path.join(holder, "image.dmg")
     build_image(os.path.join(holder, "staged"), image, with_link=True)
@@ -583,6 +580,23 @@ def self_test_mount_fallback(image):
         print("rejects a mount point whose volume refuses APFS, with a named fallback")
     finally:
         shutil.rmtree(holder, ignore_errors=True)
+
+
+def check_mount_cleanup(image, tables, revision):
+    from unittest.mock import patch
+
+    created = []
+    allocate = tempfile.mkdtemp
+
+    def record(*args, **kwargs):
+        holder = allocate(*args, **kwargs)
+        created.append(holder)
+        return holder
+
+    with patch.object(tempfile, "mkdtemp", record):
+        inspect(image, version="9.9.9", build="1", tables=tables, commit=revision)
+    if not created or any(os.path.lexists(holder) for holder in created):
+        raise AssertionError("the image audit must release every mount directory")
 
 
 def self_test_checksums():

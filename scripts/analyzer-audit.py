@@ -9,9 +9,8 @@ the previous gamepad state while holding whatever the stack happened to contain.
 Those are the same shape as the input bugs this project keeps being asked about.
 
 The finding list cannot be "zero", because some findings are modelling limits
-rather than defects: an NSNumber nil test that the retain-count checker reads as
-a boolean conversion, a VideoToolbox parameter Apple documents as pass-NULL while
-the header marks it nonnull. So the comparison is against a committed baseline,
+rather than defects: for example, an NSNumber nil test that the checker reads as
+a boolean conversion. So the comparison is against a committed baseline,
 keyed by file, checker and message shape, and counted. A new class fails, one
 more instance of an accepted class fails, and a finding that got fixed fails
 until the baseline says so -- which is the point, because a baseline nobody has
@@ -203,9 +202,6 @@ DEFAULT_ACCEPTED_REASONS = {
         "converting a pointer value of type x to a primitive boolean value":
             "the retain-count checker reports any NSNumber in a condition, "
             "including a nil test, and these sites compare or test for nil",
-        "null passed to a callee that requires a non-null":
-            "Apple's VTDecompressionSessionCreate says pass NULL for the default "
-            "decoder; the header marks the parameter nonnull",
         "user-facing text should use localized string macro":
             "wrapping the literal in MLString moved the translation behind a method "
             "call, which is one the checker does not follow, so these are call sites "
