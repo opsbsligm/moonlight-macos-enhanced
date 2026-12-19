@@ -23,7 +23,7 @@ PS4 pads plus one PS5 and one Xbox:
   * an inactive type sends nothing, stream gating and the driver switch do,
     and an explicit stop clears the pad.
 
-Self-test plants the six regressions this gate exists to catch.
+Self-test plants regressions in the same replay, including at the rate boundary.
 """
 from pathlib import Path
 import subprocess
@@ -49,6 +49,10 @@ HELPERS = ['- (void)setMotionEventStateForControllerNumber:',
            '- (void)stopMotionEventsForEntry:']
 methods = '\n'.join(method(hid_src, h) for h in HELPERS) + '\n' + \
           method(hid_src, '- (HIDDeviceControllerEntry *)entryForDevice:')
+clock_read = '(uint64_t)([[NSDate date] timeIntervalSince1970] * 1000.0)'
+if methods.count(clock_read) != 1:
+    raise SystemExit('motion event replay: expected one clock read in the shipping methods')
+methods = methods.replace(clock_read, 'replayNowMs')
 
 harness = r'''
 #import <Foundation/Foundation.h>
@@ -118,6 +122,7 @@ typedef struct {
 @implementation MCall
 @end
 static NSMutableArray *g_motion;
+static uint64_t replayNowMs = 1000;
 static void LiSendControllerMotionEventCtx(PML_INPUT_STREAM_CONTEXT ctx, uint8_t slot,
                                            uint8_t type, float x, float y, float z) {
     MCall *c = [MCall new];
@@ -293,10 +298,13 @@ int main(void) { @autoreleasepool {
     [s stopMotionEventsForEntry:e0];
     [s setMotionEventStateForControllerNumber:0 motionType:LI_MOTION_TYPE_ACCEL reportRateHz:100];
     e0.lastPS4State = ps4Packet(0, 0, 0, 4096, 0, 0);
-    uint64_t nowMs = (uint64_t)([[NSDate date] timeIntervalSince1970] * 1000.0);
+    const uint64_t nowMs = replayNowMs;
     e0.lastMotionAccelAtMs = nowMs;
     [s pushMotionEventsForEntry:e0];
     CHECK(g_motion.count == 0);          // stamp is this instant: inside 10 ms
+    e0.lastMotionAccelAtMs = nowMs - 9;
+    [s pushMotionEventsForEntry:e0];
+    CHECK(g_motion.count == 0);
     e0.lastMotionAccelAtMs = nowMs - 20;
     [s pushMotionEventsForEntry:e0];
     CHECK(g_motion.count == 1);          // 20 ms old: passes the interval
@@ -307,7 +315,7 @@ int main(void) { @autoreleasepool {
     e1.lastPS4State = ps4Packet(160, 0, 0, 0, 0, 0);
     [s setMotionEventStateForControllerNumber:1 motionType:LI_MOTION_TYPE_GYRO reportRateHz:1000];
     [s setMotionEventStateForControllerNumber:1 motionType:LI_MOTION_TYPE_ACCEL reportRateHz:1000];
-    e1.lastMotionAccelAtMs = (uint64_t)([[NSDate date] timeIntervalSince1970] * 1000.0);
+    e1.lastMotionAccelAtMs = replayNowMs;
     e1.lastMotionGyroAtMs = 0;           // gyro never sent
     [s pushMotionEventsForEntry:e1];
     CHECK(g_motion.count == 2);          // only the gyro went out
@@ -347,16 +355,36 @@ int main(void) { @autoreleasepool {
     // input-forwarding gate do too, and a stream-end stop clears the pad.
     [g_motion removeAllObjects];
     [s setMotionEventStateForControllerNumber:1 motionType:LI_MOTION_TYPE_ACCEL reportRateHz:0];
+    CHECK(e1.motionActiveTypes == LI_MOTION_TYPE_GYRO);
+    CHECK(e1.motionAccelIntervalMs == 0 && e1.motionGyroIntervalMs == 1);
+    CHECK(e1.lastMotionGyroAtMs == replayNowMs);
     [s pushMotionEventsForEntry:e1];
     CHECK(g_motion.count == 0);
+    ++replayNowMs;
+    [s pushMotionEventsForEntry:e1];
+    CHECK(g_motion.count == 1 && call_(g_motion, 0).type == LI_MOTION_TYPE_GYRO);
+    CHECK(e1.lastMotionGyroAtMs == replayNowMs);
+    [g_motion removeAllObjects];
+    [s setMotionEventStateForControllerNumber:1 motionType:LI_MOTION_TYPE_GYRO reportRateHz:0];
+    CHECK(e1.motionActiveTypes == 0);
+    ++replayNowMs;
+    [s pushMotionEventsForEntry:e1];
+    CHECK(g_motion.count == 0);
+    [s setMotionEventStateForControllerNumber:1 motionType:LI_MOTION_TYPE_GYRO reportRateHz:1000];
     s.shouldSendInputEvents = NO;
     [s pushMotionEventsForEntry:e1];
     CHECK(g_motion.count == 0);
     s.shouldSendInputEvents = YES;
+    s.suspendControllerEvents = YES;
+    [s pushMotionEventsForEntry:e1];
+    CHECK(g_motion.count == 0);
+    s.suspendControllerEvents = NO;
     s.controllerDriver = 1;
     [s pushMotionEventsForEntry:e1];
     CHECK(g_motion.count == 0);
     s.controllerDriver = 0;
+    [s pushMotionEventsForEntry:e1];
+    CHECK(g_motion.count == 1 && call_(g_motion, 0).type == LI_MOTION_TYPE_GYRO);
     [s stopMotionEventsForEntry:e1];
     CHECK(e1.motionActiveTypes == 0 && e1.motionAccelIntervalMs == 0 && e1.motionGyroIntervalMs == 0);
     puts("motion event replay passed");
@@ -397,11 +425,13 @@ def replay_probe(path):
         capture_output=True, text=True)
     if proc.returncode != 0:
         print(proc.stdout + proc.stderr)
-        return False, 'build'
+        raise SystemExit('motion event replay: probe failed to build')
     ran = subprocess.run([str(path / 'probe')], capture_output=True, text=True)
     ok = ran.returncode == 0 and 'motion event replay passed' in ran.stdout
     if not ok:
         print(ran.stdout, ran.stderr)
+        if ran.returncode != 1 or 'failed line ' not in ran.stderr:
+            raise SystemExit('motion event replay: probe failed outside a check')
     return ok, None
 
 
@@ -413,7 +443,7 @@ def replay(code, label='current'):
         return ok, label
 
 
-# The six regressions this gate exists to catch. --self-test replants each one
+# The regressions this gate exists to catch. --self-test replants each one
 # into a temporary copy of the harness and requires it to be caught, which is
 # what proves the harness would notice; the normal run replants the same list
 # on the shipping source instead.
@@ -436,6 +466,11 @@ MUTATIONS = (
     ('inactive type still sends',
      'if ((types & type) == 0) {\n            continue;\n        }',
      'if ((types | type) == 0) {\n            continue;\n        }'),
+    ('exact interval suppressed', 'nowMs - stamp < interval', 'nowMs - stamp <= interval'),
+    ('input forwarding ignored', '!self.shouldSendInputEvents ||', 'NO ||'),
+    ('suspension ignored', 'self.suspendControllerEvents ||', 'NO ||'),
+    ('driver switch ignored', 'self.controllerDriver != 0 || !self.shouldSendInputEvents',
+     '!self.shouldSendInputEvents'),
 )
 
 
