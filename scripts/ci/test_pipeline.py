@@ -429,6 +429,10 @@ class PipelineTests(Sandbox):
         for item in matrix:
             self.assertEqual(item["runner"], "xcode-27")
             self.assertEqual(item["archs"], item["variant"])
+        for steps in (CI["build-app"]["script"], [step.get("run", "") for step in jobs["build_arch"]["steps"]]):
+            build, = [command for command in steps if "scripts/ci/checked-build.py" in command]
+            self.assertIn('CODE_SIGN_IDENTITY="-"', build)
+            self.assertNotIn("CODE_SIGNING_ALLOWED=NO", build)
         for name in ("build_arch", "build_universal", "analyze"):
             job = jobs[name]
             if name != "build_arch":

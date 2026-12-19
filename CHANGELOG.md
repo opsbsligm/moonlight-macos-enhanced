@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.6.0-build2314] - 2026-12-19
+## [1.6.0-build2315] - 2026-12-19
 
 ### Changed
 - 相比公开版 2257，串流控制栏收起时改为白色细把手。默认可见部分约 3×28 点，点击区域仍为 14×48 点；拖动换边与点击展开分开处理。
@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - 修复与兼容主机的剪贴板消息格式不一致、重连后鼠标捕获状态未释放，以及画面运动时点击侧栏把手可能透传到主机的问题。
+- 统一两端构建的临时签名配置，逐架构核对安装包内应用与 AWDL 助手的双向授权要求。
 
 ## [1.6.0-build2191] - 2026-11-14
 
