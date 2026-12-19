@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.6.0-build2313] - 2026-12-19
+## [1.6.0-build2314] - 2026-12-19
 
 ### Changed
 - 相比公开版 2257，串流控制栏收起时改为白色细把手。默认可见部分约 3×28 点，点击区域仍为 14×48 点；拖动换边与点击展开分开处理。
