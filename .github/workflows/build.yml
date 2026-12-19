@@ -310,29 +310,21 @@ jobs:
     name: Build ${{ matrix.variant }}
     needs: audit
     runs-on: ${{ matrix.runner }}
+    env: &mac_toolchain
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
 
     strategy:
       fail-fast: false
       matrix:
         include:
           - variant: arm64
-            # "macos-26-arm64" is the image name in the runner-images docs, not
-            # a label. The label that selects the arm64 machine is macos-26, and
-            # a runs-on that names the image matches no hosted runner: the job
-            # then sits queued with no failure and no log to read.
-            runner: macos-26
+            runner: xcode-27
             destination: 'platform=macOS,arch=arm64'
             archs: 'arm64'
             display_name: Apple Silicon
           - variant: x86_64
-            # x86_64 is cross-compiled on the arm64 image on purpose. Intel
-            # macOS is hosted, as macos-26-intel and macos-26-large, but using
-            # it would tie every release to a second machine class for no
-            # benefit: each vendored xcframework ships a
-            # macos-arm64_x86_64 slice, so the x86_64 link is satisfied from an
-            # arm64 runner.
-            runner: macos-26
-            destination: 'platform=macOS,arch=x86_64'
+            runner: xcode-27
+            destination: 'generic/platform=macOS'
             archs: 'x86_64'
             display_name: Intel
 
@@ -351,13 +343,13 @@ jobs:
       # is what two names for one bundle did to people's /Applications).
       run: echo "APP_NAME=$(./scripts/product-name.sh)" >> "$GITHUB_ENV"
 
-    - name: Setup Xcode
-      # Pinned to a commit rather than the moving v1 tag: this step runs before the
-      # compiler on every build job and decides which toolchain the build sees.
-      # ed7a3b1 == v1
-      uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90
-      with:
-        xcode-version: latest-stable
+    - &verify_toolchain
+      name: Verify the macOS toolchain
+      run: |
+        sw_vers
+        xcodebuild -version
+        test "$(uname -m)" = arm64
+        test "$(xcrun --sdk macosx --show-sdk-version)" = 27.3
 
     - name: Prepare vendored dependencies
       # Run the same script a developer runs. This step used to duplicate the
@@ -373,9 +365,7 @@ jobs:
 
     - name: Show Build Environment
       run: |
-        xcodebuild -version
         swift --version
-        uname -m
         echo "Available schemes:"
         xcodebuild -list -project Moonlight.xcodeproj || true
 
@@ -1174,7 +1164,7 @@ jobs:
           -derivedDataPath build \
           -destination "${{ matrix.destination }}" \
           ARCHS="${{ matrix.archs }}" \
-          ONLY_ACTIVE_ARCH=YES \
+          ONLY_ACTIVE_ARCH=NO \
           CODE_SIGN_IDENTITY="-" \
           CODE_SIGNING_REQUIRED=NO \
           CODE_SIGNING_ALLOWED=NO \
@@ -1254,32 +1244,13 @@ jobs:
       run: python3 scripts/launch-code-audit.py dist/app/${APP_NAME}.app --report-identity
 
     - name: Create ${{ matrix.variant }} DMG
-      run: |
-        brew install create-dmg || true
-
-        create-dmg \
-          --volname "Moonlight macOS Enhanced (${{ matrix.variant }})" \
-          --volicon "dist/app/${APP_NAME}.app/Contents/Resources/AppIcon.icns" \
-          --window-pos 200 120 \
-          --window-size 600 400 \
-          --icon-size 100 \
-          --icon "${APP_NAME}.app" 150 185 \
-          --hide-extension "${APP_NAME}.app" \
-          --app-drop-link 450 185 \
-          "dist/Moonlight-macOS-Enhanced-${{ matrix.variant }}.dmg" \
-          "dist/app/${APP_NAME}.app" || \
-        hdiutil create -volname "Moonlight-${{ matrix.variant }}" -srcfolder "dist/app/${APP_NAME}.app" -ov -format UDZO "dist/Moonlight-macOS-Enhanced-${{ matrix.variant }}.dmg"
+      run: bash scripts/package-dmg.sh "dist/app/${APP_NAME}.app" "dist/Moonlight-macOS-Enhanced-${{ matrix.variant }}.dmg"
 
     - name: Audit the ${{ matrix.variant }} DMG
-      # Three questions the build log cannot answer. Does the image still hold the
-      # bytes that were written (hdiutil verifies the image's own checksum); is there
-      # an Applications drop target at its root (the `||` fallback above succeeds and
-      # produces an image with none, which installs nothing and stays green); and is
-      # the build number inside the image the one this commit resolved, rather than
-      # one xcconfig quietly kept from an older build.
       run: |
         python3 scripts/dmg-audit.py \
           "dist/Moonlight-macOS-Enhanced-${{ matrix.variant }}.dmg" \
+          --version "$(python3 ./scripts/project_identity.py --print-version)" \
           --build "$BUILD_NUMBER_RESOLVED" --commit "$GITHUB_SHA" --write-checksums
 
     - name: Upload ${{ matrix.variant }} app artifact
@@ -1288,7 +1259,7 @@ jobs:
         name: Moonlight-macOS-app-${{ matrix.variant }}
         path: dist/Moonlight-macOS-${{ matrix.variant }}.app.tar.gz
         if-no-files-found: error
-        retention-days: 14
+        retention-days: 7
 
     - name: Upload ${{ matrix.variant }} DMG artifact
       uses: actions/upload-artifact@v7
@@ -1296,7 +1267,7 @@ jobs:
         name: Moonlight-macOS-dmg-${{ matrix.variant }}
         path: dist/Moonlight-macOS-Enhanced-${{ matrix.variant }}.dmg
         if-no-files-found: error
-        retention-days: 14
+        retention-days: 7
 
     - name: Upload ${{ matrix.variant }} DMG checksum
       # A separate artifact on purpose: the DMG artifact keeps holding exactly one
@@ -1306,13 +1277,14 @@ jobs:
         name: Moonlight-macOS-checksum-${{ matrix.variant }}
         path: dist/Moonlight-macOS-Enhanced-${{ matrix.variant }}.dmg.sha256
         if-no-files-found: error
-        retention-days: 14
+        retention-days: 7
 
   build_universal:
     timeout-minutes: 20  # two downloads, one lipo merge, one DMG
     name: Build universal
     needs: build_arch
-    runs-on: macos-26
+    runs-on: xcode-27
+    env: *mac_toolchain
 
     steps:
     - name: Checkout
@@ -1322,6 +1294,10 @@ jobs:
       # or directory", which is a red that says nothing about the merge. Rule WF021
       # now refuses that shape wherever it is written again.
       uses: actions/checkout@v6
+      with:
+        fetch-depth: 0
+
+    - *verify_toolchain
 
     - name: Read the product name from the project
       # Every path below -- the bundle copy, the codesign target, the tar member, the DMG
@@ -1473,33 +1449,14 @@ jobs:
       run: python3 scripts/launch-code-audit.py dist/universal/${APP_NAME}.app --report-identity
 
     - name: Create universal DMG
-      run: |
-        brew install create-dmg || true
-
-        create-dmg \
-          --volname "Moonlight macOS Enhanced (universal)" \
-          --volicon "dist/universal/${APP_NAME}.app/Contents/Resources/AppIcon.icns" \
-          --window-pos 200 120 \
-          --window-size 600 400 \
-          --icon-size 100 \
-          --icon "${APP_NAME}.app" 150 185 \
-          --hide-extension "${APP_NAME}.app" \
-          --app-drop-link 450 185 \
-          "dist/Moonlight-macOS-Enhanced-universal.dmg" \
-          "dist/universal/${APP_NAME}.app" || \
-        hdiutil create -volname "Moonlight-universal" -srcfolder "dist/universal/${APP_NAME}.app" -ov -format UDZO "dist/Moonlight-macOS-Enhanced-universal.dmg"
+      run: bash scripts/package-dmg.sh "dist/universal/${APP_NAME}.app" "dist/Moonlight-macOS-Enhanced-universal.dmg"
 
     - name: Audit the universal DMG
-      # The expected build number comes from the arm64 bundle the merge started with,
-      # not from the merged one, so an image that was made from a stale copy of the
-      # app -- or from the other side's plist after the merge overwrote it -- is
-      # refused here instead of at the release page.
       run: |
-        expected_build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' \
-          work/arm64/${APP_NAME}.app/Contents/Info.plist)"
-        echo "arm64 slice build: $expected_build"
+        expected_build="$(sh Limelight/build-number.sh --print)"
         python3 scripts/dmg-audit.py \
           "dist/Moonlight-macOS-Enhanced-universal.dmg" \
+          --version "$(python3 ./scripts/project_identity.py --print-version)" \
           --build "$expected_build" --commit "$GITHUB_SHA" --write-checksums
 
     - name: Upload universal DMG checksum
@@ -1508,7 +1465,7 @@ jobs:
         name: Moonlight-macOS-checksum-universal
         path: dist/Moonlight-macOS-Enhanced-universal.dmg.sha256
         if-no-files-found: error
-        retention-days: 14
+        retention-days: 7
 
     - name: Upload universal DMG artifact
       uses: actions/upload-artifact@v7
@@ -1516,13 +1473,14 @@ jobs:
         name: Moonlight-macOS-dmg-universal
         path: dist/Moonlight-macOS-Enhanced-universal.dmg
         if-no-files-found: error
-        retention-days: 14
+        retention-days: 7
 
   analyze:
     timeout-minutes: 30  # a cold derived-data scan of the whole tree
     name: Static analyzer
     needs: audit
-    runs-on: macos-26
+    runs-on: xcode-27
+    env: *mac_toolchain
 
     steps:
     - name: Checkout
@@ -1531,13 +1489,7 @@ jobs:
         submodules: recursive
         fetch-depth: 0
 
-    - name: Setup Xcode
-      # Pinned to a commit rather than the moving v1 tag: this step runs before the
-      # compiler on every build job and decides which toolchain the build sees.
-      # ed7a3b1 == v1
-      uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90
-      with:
-        xcode-version: latest-stable
+    - *verify_toolchain
 
     - name: Prepare vendored dependencies
       run: |
@@ -1609,7 +1561,7 @@ jobs:
     name: build
     needs: [build_arch, build_universal, analyze, mutation_battery]
     runs-on: ubuntu-latest
-    if: always()
+    if: ${{ !cancelled() }}
 
     steps:
     - name: Verify required build jobs
@@ -1619,32 +1571,17 @@ jobs:
         echo "analyze result: ${{ needs.analyze.result }}"
         echo "mutation_battery result: ${{ needs.mutation_battery.result }}"
 
-        # A cancelled upstream is not a failed build. The push-concurrency rule cancels
-        # an in-flight run the moment a newer commit lands, and when the cancel lands
-        # while this gate is mid-step, the gate used to see `cancelled` where it wanted
-        # `success` and print a red X over a commit that was superseded, not broken.
-        # A real failure still outranks a cancellation: one failed job is a failed gate
-        # even if a sibling was cancelled on the way down.
-        superseded=no
         for what_result in "build_arch:${{ needs.build_arch.result }}" \
                            "build_universal:${{ needs.build_universal.result }}" \
                            "analyze:${{ needs.analyze.result }}" \
                            "mutation_battery:${{ needs.mutation_battery.result }}"; do
           name=${what_result%%:*}
           result=${what_result#*:}
-          if [ "$result" != "success" ] && [ "$result" != "cancelled" ] && [ "$result" != "skipped" ]; then
+          if [ "$result" != "success" ]; then
             echo "$name did not succeed ($result)"
             exit 1
           fi
-          if [ "$result" = "cancelled" ] || [ "$result" = "skipped" ]; then
-            superseded=yes
-          fi
         done
-
-        if [ "$superseded" = "yes" ]; then
-          echo "an upstream job was cancelled or skipped: the run was superseded, not broken"
-          exit 0
-        fi
 
         echo "All required build jobs passed."
 
@@ -1758,6 +1695,8 @@ jobs:
       with:
         name: ${{ steps.version.outputs.VERSION }}
         draft: false
+        fail_on_unmatched_files: true
+        overwrite_files: false
         prerelease: ${{ contains(github.ref, 'beta') || contains(github.ref, 'alpha') }}
         files: |
           dist/Moonlight-macOS-Enhanced-x86_64.dmg

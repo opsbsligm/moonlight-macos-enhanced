@@ -1,9 +1,9 @@
 # Moonlight for macOS — Enhanced Edition
 
 [![Build](https://github.com/opsbsligm/moonlight-macos-enhanced/actions/workflows/build.yml/badge.svg)](https://github.com/opsbsligm/moonlight-macos-enhanced/actions/workflows/build.yml)
-[![Release](https://github.com/opsbsligm/moonlight-macos-enhanced)](https://github.com/opsbsligm/moonlight-macos-enhanced/releases/latest)
+[![Release](https://img.shields.io/github/v/release/opsbsligm/moonlight-macos-enhanced)](https://github.com/opsbsligm/moonlight-macos-enhanced/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/opsbsligm/moonlight-macos-enhanced/total)](https://github.com/opsbsligm/moonlight-macos-enhanced/releases)
-[![Platform](https://img.shields.io/badge/platform-macOS%2026%2B-lightgrey)](https://developer.apple.com/macos/)
+[![Platform](https://img.shields.io/badge/platform-macOS%2027%2B-lightgrey)](https://developer.apple.com/macos/)
 [![License](https://img.shields.io/badge/license-GPL--3.0-green)](LICENSE)
 
 A standalone enhanced macOS client derived from the [Moonlight Game Streaming Project](https://github.com/moonlight-stream), historically originating from [skyhua0224/moonlight-macos-enhanced](https://github.com/skyhua0224/moonlight-macos-enhanced). Since October 2026 this repository is the independent mainline and no longer syncs with any upstream.
@@ -20,7 +20,8 @@ A standalone enhanced macOS client derived from the [Moonlight Game Streaming Pr
 - Multi-channel audio plus microphone streaming
 - Virtual Xbox 360 controller, with device-identification fixes for Xbox Elite 2 and Betop Zeus pads
 - Core HID high-precision mouse input, in both locked and free-pointer modes
-- **A streaming control bar docked on one screen edge**: a handle that stays visible at the edge (14×48 points while idle) and can be dragged to any of the four edges. In free-pointer or explicitly released mode a local pointer dwelling 12pt inward for 120ms only *lights the handle* - the game keeps the pointer and nothing opens - and **clicking the lit handle** is what expands the bar, against the same rectangle that was drawn (in remote-desktop mode the capture flag stays on while the local pointer remains authoritative, so the handle lights and takes that click there too). **In locked game mode there is no local pointer to hover and the remote cursor position is never guessed** — there the open-control-center shortcut (`⌃⌥C` by default) always opens the sidebar and closes it again on the next press (never while the handle is being dragged), and the release-mouse shortcut hands the pointer back so the handle can be lit and clicked like any other arrival. Nothing at the edge opens the bar on its own while locked: the two-flick gesture that once stood in for arrival completed during ordinary aiming and took the pointer out of the game every time, so it is deleted rather than retuned. A bar whose handle the pointer never reached returns the pointer to the game after about 2500ms; once the pointer has been on it, it collapses 450ms after leaving. Detection is in local pointer and window points, never scaled by stream resolution (entry design, pointer ownership and field evidence in [`docs/edge-sidebar-locked-entry-2026-09-28.md`](docs/edge-sidebar-locked-entry-2026-09-28.md))
+- **Streaming sidebar**: the collapsed white grip is about 3×28 pt in a 14×48 pt target by default. Click to open or drag to any edge. With a local pointer, an edge dwell can open the bar or just highlight the grip, depending on your settings. In locked game mode use `⌃⌥C` by default. See the [pointer ownership design notes](docs/history/incidents/edge-sidebar-locked-entry-2026-09-28.md).
+- **MetalFX upscaling** enlarges the decoded image, not the host resolution or bitrate. **VideoToolbox interpolation** adds intermediate frames, not source frames. It requires the enhanced Metal renderer, SDR, compatible hardware and a suitable stream size. Forcing interpolation relaxes only the refresh cadence check.
 - A live performance overlay, plus the real state of the video pipeline — whether MetalFX and VideoToolbox frame interpolation actually took effect
 - Chinese and English interfaces: menus, permission prompts and the log panel are all localised
 - **A devices pane**: lists what is on the local USB bus, attributes each device to a specific reason (reserved class / local input device / no matching rule / precondition unmet), reports whether *this* build's signature could load a driver extension at all, and reads the host's claim as one of four answers — offered, refused, unreachable, or never asked. `unreachable` is deliberately not a refusal: no route, an error status, or an answer signed by a different machine all land there, and calling it a refusal would be reporting a decision nobody heard.
@@ -35,29 +36,27 @@ A standalone enhanced macOS client derived from the [Moonlight Game Streaming Pr
 
 ## What it does not do yet
 
-- **No USB device redirection.** The devices pane diagnoses only. Redirection still needs a Developer ID signature and a host-side virtual bus, and neither is in place, so it promises no handover will succeed. The trade-off is in [`docs/usb-redirection-design.md`](docs/usb-redirection-design.md) and the host side would have to agree to [`docs/usb-redirection-host-contract.md`](docs/usb-redirection-host-contract.md).
-- **macOS 26.0 or newer at runtime.** `MACOSX_DEPLOYMENT_TARGET = 26.0`, because the Liquid Glass window layer needs it. What supporting macOS 15/12 would take (upstream issue #26) is in [`docs/contributing.md`](docs/contributing.md).
-- **Every build carries an install step.** These builds are ad-hoc signed, so the first launch needs an allowance under System Settings → Privacy & Security.
+- **No USB device redirection.** The devices pane diagnoses only. A certificate alone cannot enable passthrough. The [host protocol](docs/usb-redirection-host-contract.md) is a proposal.
+- **Requires macOS 27.0 or newer.** Earlier versions are not supported.
 
 ## Download and install
 
-1. Take the newest image from [Releases](https://github.com/opsbsligm/moonlight-macos-enhanced/releases/latest): `Moonlight-macOS-Enhanced-{arm64,x86_64,universal}.dmg`, each with a matching `.sha256`. Images are named per architecture rather than per version — the version is checked inside the image against the build number CI computed, not against a filename. If you are unsure, take `universal`.
-2. Open the DMG and drag `MoonlightEnhanced.app` into Applications. In Finder, the Dock and the Force Quit list it appears as 「Moonlight 增强版」.
-3. On first launch, allow it under System Settings → Privacy & Security.
+1. Download a DMG and its matching `.sha256` from [Releases](https://github.com/opsbsligm/moonlight-macos-enhanced/releases/latest). Use `arm64` on Apple Silicon. All builds require macOS 27.0+. The cross-compiled slices in `x86_64` and `universal` do not imply Intel Mac support.
+2. In the download folder, run `shasum -a 256 -c Moonlight-macOS-Enhanced-arm64.dmg.sha256` for the arm64 image. Stop if verification fails.
+3. Once you trust the source and see `OK`, quit the enhanced client and drag `MoonlightEnhanced.app` into Applications. It can coexist with the original `Moonlight.app`. Keep both.
 
-> ℹ️ This build installs as `MoonlightEnhanced.app`, so it no longer replaces the Qt client's `Moonlight.app` (issue #41) and the two can live side by side. If `/Applications` still holds a `Moonlight.app` installed by an earlier build of *this* repository, delete it first: both carry the same bundle identifier (`std.skyhua.MoonlightMac2`), so LaunchServices may keep launching the stale copy and the permissions follow the old path.
+> This build is ad-hoc signed, not notarized by Apple. macOS may block it. A checksum verifies file integrity, not developer identity. Grant permissions only as needed; do not reset them.
 
 ## Building from source
 
 ```bash
-git clone --recurse-submodules <repo-url>
+git clone --recurse-submodules https://github.com/opsbsligm/moonlight-macos-enhanced.git
 cd moonlight-macos-enhanced
-scripts/download-frameworks.sh   # FFmpeg / SDL2 / OpenSSL — required before the first build
-scripts/build.sh
-scripts/package-dmg.sh
+bash scripts/build.sh --debug
+bash scripts/build.sh
 ```
 
-Skipping `download-frameworks.sh` makes common-c fail to compile, because `libs/` is gitignored by design. Xcode and deployment-target requirements are in [`docs/contributing.md`](docs/contributing.md).
+The build script prepares dependencies. Without `--debug` it builds Release and packages a DMG. Release builds use Xcode 27.3 and the macOS 27.3 SDK. See the [build requirements](docs/contributing.md).
 
 ## Reporting a problem
 

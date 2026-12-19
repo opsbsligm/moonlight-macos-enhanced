@@ -107,18 +107,16 @@ def write_checksum(image, directory=None):
 
 
 def read_checksum(sidecars):
-    """Map basename -> expected hash across one or more sidecar files."""
+    """Each generated sidecar must name exactly its own image."""
     wanted = {}
     for path in sidecars:
-        for line in open(path, encoding="utf-8"):
-            line = line.strip()
-            if not line:
-                continue
-            parts = line.split()
-            if len(parts) < 2 or len(parts[0]) not in (32, 64):
-                raise SystemExit("error: %s has a line that is not a checksum line: %r"
-                                 % (path, line))
-            wanted[os.path.basename(parts[1].lstrip("*"))] = parts[0].lower()
+        with open(path, encoding="utf-8") as handle:
+            record = re.fullmatch(r"([0-9a-f]{64})  ([^/\r\n]+)\n?", handle.read())
+        if not record or record[2] + ".sha256" != os.path.basename(path):
+            raise SystemExit("error: expected a single matching SHA-256 record in %s" % path)
+        if record[2] in wanted:
+            raise SystemExit("error: duplicate checksum for %s" % record[2])
+        wanted[record[2]] = record[1]
     if not wanted:
         raise SystemExit("error: %s record no checksums, so nothing would be verified"
                          % ", ".join(sidecars))

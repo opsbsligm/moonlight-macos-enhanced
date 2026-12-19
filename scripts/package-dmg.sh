@@ -14,10 +14,9 @@ PROJECT_DIR="$(dirname -- "$SCRIPT_DIR")"
 
 APP_NAME="$(bash "${SCRIPT_DIR}/product-name.sh")"
 APP_PATH="${1:-${PROJECT_DIR}/build/xcode/derivedData/Build/Products/Release/${APP_NAME}.app}"
-APP_NAME=$(basename "$APP_PATH" .app)
 
-if [[ ! -d "$APP_PATH" ]]; then
-  echo "error: App not found at $APP_PATH" >&2
+if [[ ! -d "$APP_PATH" || "$(basename "$APP_PATH")" != "$APP_NAME.app" ]]; then
+  echo "error: expected $APP_NAME.app at $APP_PATH" >&2
   exit 1
 fi
 
@@ -25,8 +24,12 @@ echo "Packaging $APP_NAME.app into DMG..."
 
 # Single source of truth: version info comes from the built app's Info.plist.
 # DMG name is ALWAYS "Moonlight-<version>-build<buildnum>.dmg".
-VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Contents/Info.plist" 2>/dev/null || echo "1.0.0")
-BUILD_NUM=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP_PATH/Contents/Info.plist" 2>/dev/null || echo "1")
+VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Contents/Info.plist")
+BUILD_NUM=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP_PATH/Contents/Info.plist")
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ! "$BUILD_NUM" =~ ^[1-9][0-9]*$ ]]; then
+  echo "error: missing or invalid bundle version or build number" >&2
+  exit 1
+fi
 DMG_NAME="Moonlight-${VERSION}-build${BUILD_NUM}.dmg"
 OUTPUT_DMG="${2:-${PROJECT_DIR}/build/${DMG_NAME}}"
 
@@ -47,32 +50,18 @@ ln -s /Applications "$STAGING_DIR/Applications"
 # the argument means the input bundle is not rewritten, and installing before sealing is
 # what makes the signature cover the sentences -- so the signing step has to come after.
 bash "${SCRIPT_DIR}/codesign-bundle.sh" "$STAGING_DIR/$APP_NAME.app"
+codesign --verify --deep --strict "$STAGING_DIR/$APP_NAME.app"
 
-# Copy post-install fix script
-cp "${SCRIPT_DIR}/fix-moonlight-permissions.sh" "$STAGING_DIR/"
-chmod +x "$STAGING_DIR/fix-moonlight-permissions.sh"
+cat > "$STAGING_DIR/安装说明.txt" << README_EOF
+Moonlight Enhanced ${VERSION} (build ${BUILD_NUM}) — macOS 27.0+
 
-# Create README with installation instructions
-cat > "$STAGING_DIR/安装说明.txt" << 'README_EOF'
-Moonlight macOS 安装说明
-========================
+1. 核对下载来源及同一版本的 SHA-256。校验失败请勿安装。
+2. 退出增强版，将 ${APP_NAME}.app 拖入 Applications。保留原版 Moonlight.app。
+3. 本包使用临时签名，未经 Apple 公证。按需授权；系统阻止运行时请先核查来源。
 
-1. 将 ${APP_NAME}.app 拖入 Applications 文件夹
-
-2. 安装后修复权限（重要！）：
-   - 打开 终端 (Terminal)
-   - 运行以下命令：
-     bash "/Applications/${APP_NAME}.app/Contents/Resources/../../fix-moonlight-permissions.sh"
-   - 或者双击本 DMG 中的 fix-moonlight-permissions.sh
-
-3. 首次启动：
-   - 右键点击 Moonlight → 打开
-   - 在弹出的对话框中点击"打开"
-   - 当弹出网络权限请求时点击"允许"
-
-4. 如需手动修复：
-   - 系统设置 → 隐私与安全性 → 本地网络 → 开启 Moonlight
-   - 系统设置 → 隐私与安全性 → 仍要打开 → 点击"仍要打开"
+1. Verify the source and SHA-256 for this release. Do not install if the check fails.
+2. Quit the enhanced client and drag ${APP_NAME}.app to Applications. Keep Moonlight.app.
+3. This build is ad-hoc signed, not notarized by Apple. Grant only needed permissions.
 README_EOF
 
 # Create the DMG

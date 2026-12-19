@@ -23,18 +23,23 @@ if [[ ! -d "$IMAGES_DIR" ]]; then
   exit 1
 fi
 
-shopt -s nullglob
-sidecars=("$CHECKSUM_DIR"/*.sha256)
-if (( ${#sidecars[@]} == 0 )); then
-  echo "error: $CHECKSUM_DIR holds no .sha256 file; a release with no checksums is unverifiable" >&2
+shopt -s nullglob dotglob
+variants=(arm64 x86_64 universal)
+images=("$IMAGES_DIR"/*)
+sidecars=("$CHECKSUM_DIR"/*)
+if (( ${#images[@]} != ${#variants[@]} || ${#sidecars[@]} != ${#variants[@]} )); then
+  echo "error: expected exactly three release images and three matching checksums" >&2
   exit 1
 fi
+for variant in "${variants[@]}"; do
+  name="Moonlight-macOS-Enhanced-$variant.dmg"
+  for asset in "$IMAGES_DIR/$name" "$CHECKSUM_DIR/$name.sha256"; do
+    if [[ ! -f "$asset" || ! -s "$asset" || -L "$asset" ]]; then
+      echo "error: expected a nonempty regular file at $asset" >&2
+      exit 1
+    fi
+  done
+done
 
-# The two directories belong to whoever called this, so they are made absolute
-# before the script moves to its own project root to find the audit.
-CHECKSUM_DIR="$(cd "$CHECKSUM_DIR" && pwd)"
-IMAGES_DIR="$(cd "$IMAGES_DIR" && pwd)"
-
+python3 "$PROJECT_DIR/scripts/dmg-audit.py" --verify-checksums "${sidecars[@]}" --search "$IMAGES_DIR"
 cp "${sidecars[@]}" "$IMAGES_DIR"/
-cd "$PROJECT_DIR"
-python3 scripts/dmg-audit.py --verify-checksums "$IMAGES_DIR"/*.sha256 --search "$IMAGES_DIR"

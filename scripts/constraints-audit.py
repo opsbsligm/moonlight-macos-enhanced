@@ -235,14 +235,14 @@ check(re.search(r"^concurrency:$", head, re.M) is not None,
 # image name in the docs; naming the image matches no runner, and the job then sits
 # queued with no failure and no log. The allowlist is the published label set, so
 # an invented spelling fails here instead of stalling a pipeline.
-MACOS_ARM64_LABELS = {"macos-latest", "macos-26", "macos-26-xlarge",
+MACOS_ARM64_LABELS = {"xcode-27", "macos-latest", "macos-26", "macos-26-xlarge",
                       "macos-15", "macos-15-xlarge"}
 MACOS_INTEL_LABELS = {"macos-latest-large", "macos-26-large", "macos-26-intel",
                       "macos-15-large", "macos-15-intel"}
 UBUNTU_LABELS = {"ubuntu-latest", "ubuntu-24.04", "ubuntu-22.04"}
 
 macos_labels = sorted(set(re.findall(
-    r"^\s*(?:runner|runs-on):\s*(macos-[A-Za-z0-9.-]+)\s*$", workflow, re.M)))
+    r"^\s*(?:runner|runs-on):\s*((?:macos|xcode)-[A-Za-z0-9.-]+)\s*$", workflow, re.M)))
 ubuntu_labels = sorted(set(re.findall(
     r"^\s*runs-on:\s*(ubuntu-[A-Za-z0-9.-]+)\s*$", workflow, re.M)))
 unknown = [label for label in macos_labels + ubuntu_labels
